@@ -28,6 +28,7 @@ _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:"
     r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}"
+    r"|sk_(?:live|test)_[A-Za-z0-9]{16,}"
     r"|gh[pousr]_[A-Za-z0-9_]{16,}"
     r"|github_pat_[A-Za-z0-9_]{16,}"
     r"|AKIA[0-9A-Z]{12,}"
