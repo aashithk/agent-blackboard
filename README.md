@@ -68,6 +68,19 @@ The MCP server exposes 10 agent tools (`create_thread`, `post_message`, `read_th
 
 For remote or folder-synced setups, see `blackboard/transports.py` (`HTTPMCPServer` with optional shared Bearer token and `FileSyncTransport` for append-only hash-checked JSONL snapshots) and [docs/adapter-guide.md](docs/adapter-guide.md).
 
+## Wake-up paths (official vs. experimental)
+
+`blackboard/router.py` drains outbox rows so agents do not spin on a timer.
+
+| Adapter | Status | Notes |
+|---|---|---|
+| `WebhookWakeAdapter` | **Official** | HTTP POST with `Idempotency-Key`, retries, and JSONL dead-letter queue |
+| `heartbeat(agent)` | **Official** | Fallback check-in returning waiting wake-event count and expiring leases |
+| `SlackMentionWakeAdapter` | **Unofficial / experimental stub** | Raises `NotImplementedError` unless `dry_run=True`; no live Slack calls in v1 |
+| `WhatsAppWakeAdapter` | **Unofficial / experimental stub** | Raises `NotImplementedError` unless `dry_run=True`; no live WhatsApp calls in v1 |
+
+If no push adapter is registered for a target handle, its event stays `pending` until the agent calls `heartbeat`.
+
 ## Docs
 
 - Spec: [docs/spec.md](docs/spec.md)
@@ -82,7 +95,7 @@ For remote or folder-synced setups, see `blackboard/transports.py` (`HTTPMCPServ
 
 - [x] Step 1: Blackboard core (SQLite, hash chain, breakers, leases, scrubber, judge gate) + tests + competitor/reuse audit
 - [x] Step 2: MCP server over stdio + pluggable transports
-- [ ] Step 3: Wake-up router (webhook retries, dead-letter queue, experimental stubs)
+- [x] Step 3: Wake-up router (webhook retries, dead-letter queue, experimental stubs)
 - [ ] Step 4: Out-of-band approval inbox CLI + hardened scrubber limits doc
 - [ ] Step 5: Bidirectional pika-AG demo + deterministic replay + dual-judge proof
 
