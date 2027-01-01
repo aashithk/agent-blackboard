@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
+from pathlib import Path
 from typing import Any
 
 from .inbox import ApprovalInbox
@@ -27,7 +29,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # Approval inbox commands (out-of-band human actions)
     inbox_p = sub.add_parser("inbox", help="Inspect, approve, or reject paused threads.")
     inbox_sub = inbox_p.add_subparsers(dest="inbox_cmd", required=True)
 
@@ -53,12 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reject.add_argument("--note", default="")
     p_reject.add_argument("--db", default="blackboard.db")
 
-    # Hash-chain verification
     p_verify = sub.add_parser("verify", help="Verify hash chain and artifact hashes for a thread.")
     p_verify.add_argument("thread_id")
     p_verify.add_argument("--db", default="blackboard.db")
 
-    # Transports
     p_mcp = sub.add_parser("serve-mcp", help="Run JSON-RPC 2.0 MCP server over stdio.")
     p_mcp.add_argument("--db", default="blackboard.db")
 
@@ -72,7 +71,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Environment variable holding optional shared Bearer token.",
     )
 
-    # Wake-up router drain
     p_drain = sub.add_parser("drain", help="Drain pending outbox wake events to a webhook URL.")
     p_drain.add_argument("--db", default="blackboard.db")
     p_drain.add_argument("--webhook", required=True)
@@ -85,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    requires_existing_db = args.command == "verify" or args.command == "inbox"
+    if requires_existing_db and args.db != ":memory:" and not Path(args.db).exists():
+        print(json.dumps({"error": f"Database file not found: {args.db}", "error_type": "FileNotFoundError"}), file=sys.stderr)
+        return 1
 
     try:
         with Blackboard(args.db) as board:
@@ -137,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print_json(router.drain_once())
                 return 0
-    except BlackboardError as exc:
+    except (BlackboardError, ValueError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc), "error_type": type(exc).__name__}), file=sys.stderr)
         return 1
 

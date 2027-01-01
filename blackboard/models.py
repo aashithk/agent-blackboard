@@ -5,6 +5,7 @@ USER_REVIEW = "USER_REVIEW"
 GENESIS_HASH = "GENESIS"
 RESTRICTED_ACTIONS = frozenset({"spend", "publish", "push_code"})
 JUDGE_GATED_ACTIONS = frozenset({"deliverable", "spend", "publish", "push_code"})
+VALID_ACTIONS = frozenset({"handoff", "question", "answer", "deliverable", "spend", "publish", "push_code"})
 
 
 class BlackboardError(Exception):

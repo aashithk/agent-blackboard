@@ -1,41 +1,42 @@
-# Security Limits (Read Honestly)
+# Security Limits
 
-Agent Blackboard gives personal agents practical guardrails. It is **not** a full enterprise DLP platform or a hosted multi-tenant security suite.
+Agent Blackboard gives personal agents practical guardrails. It is **not** enterprise data loss prevention (DLP) or a multi-tenant hosted security suite.
 
-## 1. What the default scrubber catches (and what it misses)
+## 1. What the default scrubber catches (and misses)
 
 `DefaultRegexScrubber` (`blackboard/scrubber.py`) runs on every free-text write path: thread titles, message bodies, artifact contents, task titles, judge reasons, approval notes, router errors, and outbox payloads.
 
 **Caught automatically:**
 - Email addresses (including `+` tags and subdomains) -> `[REDACTED_EMAIL]`
 - US and international phone numbers (`+1-555-019-9999`, `(555) 010-2233`, `+44 20 7946 0958`, `555.019.8821`) -> `[REDACTED_PHONE]`
-- Common secret and token prefixes (`sk-`, `sk-proj-`, `sk-ant-`, `sk_live_`, `sk_test_`, `pk_live_`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, `xoxb-`, `xoxp-`) -> `[REDACTED_TOKEN]`
-- `Bearer ...` authorization values, JWTs, PEM private key blocks, and inline `api_key=...`, `secret=...`, `password=...`, `token=...` assignments -> `[REDACTED_TOKEN]`
+- Common secret prefixes -> `[REDACTED_TOKEN]`: `sk-` / `sk-proj-` / `sk-ant-` / `sk_live_` / `sk_test_` / `pk_live_` / `rk_live_` / `ghp_` / `github_pat_` (16+ chars after prefix), `AIza` (20+ chars), `AKIA` (12+ chars), `xoxb-` / `xoxp-` / `xoxa-` / `xoxr-` / `xoxs-` (10+ chars)
+- `Bearer` authorization values (8+ chars), JWTs (`eyJ...eyJ...`), and PEM private key blocks -> `[REDACTED_TOKEN]`
+- Inline assignments for `api_key`, `secret`, `password`, `passwd`, `access_token`, `auth_token`, `client_secret`, and `token` (with `:` or `=`), matching unquoted values of 6+ chars or quoted values of 6+ chars (including values with spaces) -> `[REDACTED_TOKEN]`
 
 **Not caught (treat it as a seatbelt, not DLP):**
 - Base64-encoded, hex-encoded, split, or obfuscated secrets.
-- Brand-new vendor token prefixes not covered by the regex list.
-- Free-text personal details like home addresses, dates of birth, or someone's full name in prose.
-- Agent handle fields (`author`, `next_actor`, `reviewer`): always use short aliases like `pika` or `ag`, never real names or emails.
+- Brand-new vendor token prefixes outside the regex list above.
+- Free-text personal details like home addresses, dates of birth, or names in prose.
+- Identifier fields stored raw (do not put emails, phone numbers, or secrets in them): `author`, `next_actor`, `reviewer`, `judge_id`, `artifact_id`, `thread_id`, `task_id`, `agent`, and `claimed_by`. Always use short handles like `pika` or `ag`.
 
-**How to upgrade it without changing the core:** implement the two-line `Scrubber` protocol (`def scrub(self, text: str) -> tuple[str, int]`) wrapping [Presidio](https://github.com/data-privacy-stack/presidio) (MIT) or [detect-secrets](https://github.com/Yelp/detect-secrets) (Apache-2.0) and pass it into `Blackboard(db_path, scrubber=YourScrubber())`.
+**How to upgrade without touching the core:** implement the one-method `Scrubber` protocol (`def scrub(self, text: str) -> tuple[str, int]`) wrapping [Presidio](https://github.com/data-privacy-stack/presidio) (MIT) or [detect-secrets](https://github.com/Yelp/detect-secrets) (Apache-2.0) and pass it into `Blackboard(db_path, scrubber=YourScrubber())`.
 
-## 2. Why approvals stay out-of-band
+## 2. Approvals off MCP (and shell isolation)
 
-We adopted a key security rule from [Delego](https://github.com/Delego-Dev/delego) (Apache-2.0): **the agent that proposes work must never hold the button that approves it.**
+Following [Delego](https://github.com/Delego-Dev/delego) (Apache-2.0), the agent proposing work should not hold the approve button.
 
-- `approve_thread` and `reject_thread` are **omitted** from MCP `tools/list`.
-- Calling them directly via MCP `tools/call` returns `isError: true`.
-- Only the human-operated CLI (`python3 -m blackboard inbox approve|reject ...`) or direct local Python `ApprovalInbox` API can reopen or reject a `needs_approval` thread.
+- `approve_thread` and `reject_thread` are omitted from MCP `tools/list`.
+- Calling them via MCP `tools/call` returns `isError: true`.
+- **Important limits:** CLI approval (`python3 -m blackboard inbox approve|reject ...`) relies on OS and shell isolation. An agent with shell access on the same machine can invoke the CLI unless blocked by user/container permissions. Likewise, Python `AgentAdapter` subclasses receive the local `Blackboard` object directly, so connect untrusted agents over MCP instead.
 
 ## 3. Hash chain scope
 
-Every message and approval chains a SHA-256 hash to the previous entry (`prev_hash` -> `entry_hash`) and pins every referenced artifact's `content_sha256`. Running `python3 -m blackboard verify <thread_id>` detects edits or missing rows inside SQLite.
+Messages, verdicts, and approvals share one SHA-256 hash chain per thread (`prev_hash` -> `entry_hash`) and pin every referenced artifact's `content_sha256`. Running `python3 -m blackboard verify <thread_id>` detects edits or missing rows inside SQLite.
 
-**Limit:** the v1 hash chain is unsigned (no asymmetric keys). Anyone with direct write access to the SQLite file could rewrite the entire chain from turn 1 unless you mirror envelopes to an append-only backup or Git history.
+**Limit:** v1 hash chains are unsigned (no cryptographic signing keys). Anyone with direct write access to the SQLite file could rewrite the entire chain from turn 1 unless you export thread snapshots (messages, verdicts, approvals, and artifacts) to an append-only backup or Git history.
 
-## 4. Wake-up channel limits
+## 4. Wake-up and HTTP transport limits
 
-- **Official in v1:** `WebhookWakeAdapter` (HTTP POST with `Idempotency-Key`, retries, dead-letter JSONL) and `heartbeat(agent)` pull check-in.
-- **Unofficial / experimental stubs:** `SlackMentionWakeAdapter` and `WhatsAppWakeAdapter` raise `NotImplementedError` unless `dry_run=True`. Do not treat chat-bridge wake-ups as guaranteed delivery; always fall back to `heartbeat`.
-- **Single-machine local default:** `HTTPMCPServer` binds to `127.0.0.1` by default and accepts an optional shared Bearer token (`BLACKBOARD_TOKEN`). For cross-network use, put it behind HTTPS and real auth.
+- **Official in v1:** `WebhookWakeAdapter` (HTTP POST with `Idempotency-Key`, retries, dead-letter JSONL) and `heartbeat(agent)` pull check-in. If you run two routers concurrently against one DB, deduplicate on the receiver side with `Idempotency-Key`.
+- **Unofficial / experimental stubs:** `SlackMentionWakeAdapter` and `WhatsAppWakeAdapter` raise `NotImplementedError` unless `dry_run=True`. Never rely on them as guaranteed delivery; fall back to `heartbeat`.
+- **Local HTTP defaults:** `HTTPMCPServer` binds to `127.0.0.1`, caps request bodies at 1 MiB, requires `Content-Type: application/json`, blocks browser `Origin` requests when no `auth_token` is set, and accepts an optional shared Bearer token (`BLACKBOARD_TOKEN`). Put it behind HTTPS and real auth before exposing it beyond localhost.

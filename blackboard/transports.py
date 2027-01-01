@@ -2,9 +2,11 @@
 
 Transports included in stdlib:
 - HTTPMCPServer: JSON-RPC 2.0 over HTTP POST /mcp with optional Bearer token.
-- FileSyncTransport: append-only scrubbed JSONL envelope export/import
-  suited for local shared folders or Drive-synced files.
-- AgentAdapter: small base class so a new agent joins in under 30 minutes.
+- FileSyncTransport: append-only scrubbed JSONL envelope export and
+  hash-verified reading for local shared folders or Drive-synced folders.
+- AgentAdapter: small base class for wiring a Python worker directly to a
+  local Blackboard instance. (For technical isolation from approve_thread,
+  connect untrusted agents over MCP instead of passing Blackboard directly.)
 """
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ from .mcp_server import handle_mcp_request
 from .models import SCHEMA_VERSION, ValidationError
 from .store import Blackboard, _canonical_json, _sha256_text
 
+MAX_HTTP_BODY_BYTES = 1_048_576  # 1 MiB
+
 
 class AgentAdapter(ABC):
-    """Minimal contract for connecting a new agent or tool to the blackboard."""
+    """Minimal contract for connecting a Python agent worker to a local board."""
 
     @property
     @abstractmethod
@@ -34,13 +38,17 @@ class AgentAdapter(ABC):
         """Handle one wake event and return an optional result payload."""
 
     def run_once(self, board: Blackboard) -> list[dict[str, Any]]:
-        """Check pending wake events via heartbeat and handle each once."""
+        """Check pending wake events via heartbeat and handle each independently."""
         hb = board.heartbeat(self.agent_id)
         results: list[dict[str, Any]] = []
         for event in hb["pending_events"]:
-            outcome = self.on_wake(board, event)
-            board.ack_outbox(event["event_id"])
-            results.append({"event_id": event["event_id"], "outcome": outcome})
+            try:
+                outcome = self.on_wake(board, event)
+                board.ack_outbox(event["event_id"])
+                results.append({"event_id": event["event_id"], "status": "ok", "outcome": outcome})
+            except Exception as exc:
+                board.fail_outbox(event["event_id"], str(exc), dead_letter=False)
+                results.append({"event_id": event["event_id"], "status": "error", "error": str(exc)})
         return results
 
 
@@ -54,9 +62,11 @@ class HTTPMCPServer:
         host: str = "127.0.0.1",
         port: int = 8765,
         auth_token: str | None = None,
+        max_body_bytes: int = MAX_HTTP_BODY_BYTES,
     ) -> None:
         self.board = board
         self.auth_token = auth_token
+        self.max_body_bytes = max_body_bytes
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -91,10 +101,23 @@ class HTTPMCPServer:
                 if not self._authorized():
                     self._send_json(401, {"error": "Unauthorized"})
                     return
+                if not outer.auth_token and self.headers.get("Origin"):
+                    self._send_json(403, {"error": "Cross-origin browser requests require auth_token."})
+                    return
+                content_type = self.headers.get("Content-Type", "")
+                if not content_type.lower().split(";", 1)[0].strip() == "application/json":
+                    self._send_json(415, {"error": "Content-Type must be application/json."})
+                    return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
                     self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
+                if length < 0:
+                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
+                if length > outer.max_body_bytes:
+                    self._send_json(413, {"error": f"Request body exceeds {outer.max_body_bytes} bytes."})
                     return
                 raw = self.rfile.read(length)
                 try:
@@ -128,7 +151,7 @@ class HTTPMCPServer:
 
 
 class FileSyncTransport:
-    """Append-only scrubbed JSONL envelope transport for local or synced folders."""
+    """Append-only scrubbed JSONL envelope export and hash-verified reader."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -162,14 +185,19 @@ class FileSyncTransport:
         return envelope
 
     def read_envelopes(self) -> list[dict[str, Any]]:
-        """Read and hash-verify every JSONL envelope in the sync file."""
+        """Read and verify the outer envelope_sha256 of every line in the JSONL file."""
         if not self.path.exists():
             return []
         envelopes: list[dict[str, Any]] = []
         for idx, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
-            item = json.loads(line)
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValidationError(f"Malformed JSON envelope at line {idx} in {self.path}: {exc.msg}") from exc
+            if not isinstance(item, dict):
+                raise ValidationError(f"Envelope at line {idx} in {self.path} must be a JSON object.")
             expected = item.get("envelope_sha256")
             body = {k: v for k, v in item.items() if k != "envelope_sha256"}
             actual = _sha256_text(_canonical_json(body))

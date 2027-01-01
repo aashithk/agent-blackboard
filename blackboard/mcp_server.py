@@ -12,12 +12,12 @@ import json
 import sys
 from typing import Any, TextIO
 
-from .models import BlackboardError, SCHEMA_VERSION
+from .models import BlackboardError, SCHEMA_VERSION, ValidationError
 from .store import Blackboard
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "agent-blackboard"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.5.0"
 
 FORBIDDEN_MCP_TOOLS = frozenset({"approve_thread", "reject_thread"})
 
@@ -50,7 +50,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "action_type": {
                     "type": "string",
                     "default": "handoff",
-                    "description": "handoff, deliverable, spend, publish, or push_code.",
+                    "description": "handoff, question, answer, deliverable, spend, publish, or push_code.",
                 },
                 "artifact_id": {"type": "string"},
                 "artifact_version": {"type": "integer", "minimum": 1},
@@ -134,7 +134,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "result_artifact_id": {"type": "string"},
                 "result_artifact_version": {"type": "integer", "minimum": 1},
             },
-            "required": ["task_id", "agent"],
+            "required": ["task_id", "agent", "lease_token"],
         },
     },
     {
@@ -172,6 +172,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def _require_bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValidationError(f"{field} must be a JSON boolean (true or false).")
+    return value
+
+
+def _require_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{field} must be an integer.")
+    return value
 
 
 def _tool_result(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
@@ -231,7 +243,7 @@ def handle_mcp_request(board: Blackboard, request: Any) -> dict[str, Any] | None
         return _jsonrpc_result(req_id, {"tools": TOOL_DEFINITIONS})
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         if not isinstance(name, str) or not name.strip():
             return _jsonrpc_result(req_id, _tool_result({"error": "Tool name is required."}, is_error=True))
         if not isinstance(args, dict):
@@ -257,12 +269,18 @@ def _call_tool(board: Blackboard, name: str, args: dict[str, Any]) -> dict[str, 
         if name == "create_thread":
             data = board.create_thread(
                 args["title"],
-                max_turns=int(args.get("max_turns", 12)),
-                budget_usd=float(args.get("budget_usd", 1.0)),
-                requires_judge_pass=bool(args.get("requires_judge_pass", False)),
+                max_turns=_require_int(args.get("max_turns", 12), "max_turns"),
+                budget_usd=args.get("budget_usd", 1.0),
+                requires_judge_pass=_require_bool(args.get("requires_judge_pass", False), "requires_judge_pass"),
                 thread_id=args.get("thread_id"),
             )
         elif name == "post_message":
+            verdict_id = args.get("judge_verdict_id")
+            if verdict_id is not None:
+                verdict_id = _require_int(verdict_id, "judge_verdict_id")
+            art_ver = args.get("artifact_version")
+            if art_ver is not None:
+                art_ver = _require_int(art_ver, "artifact_version")
             data = board.post_message(
                 args["thread_id"],
                 args["author"],
@@ -270,10 +288,10 @@ def _call_tool(board: Blackboard, name: str, args: dict[str, Any]) -> dict[str, 
                 args["next_actor"],
                 action_type=args.get("action_type", "handoff"),
                 artifact_id=args.get("artifact_id"),
-                artifact_version=args.get("artifact_version"),
+                artifact_version=art_ver,
                 lease_token=args.get("lease_token"),
-                judge_verdict_id=args.get("judge_verdict_id"),
-                cost_usd=float(args.get("cost_usd", 0.0)),
+                judge_verdict_id=verdict_id,
+                cost_usd=args.get("cost_usd", 0.0),
             )
         elif name == "read_thread":
             data = board.read_thread(args["thread_id"])
@@ -285,10 +303,10 @@ def _call_tool(board: Blackboard, name: str, args: dict[str, Any]) -> dict[str, 
                 thread_id=args.get("thread_id"),
             )
         elif name == "read_artifact":
-            data = board.read_artifact(
-                args["artifact_id"],
-                version=args.get("version"),
-            )
+            art_ver = args.get("version")
+            if art_ver is not None:
+                art_ver = _require_int(art_ver, "version")
+            data = board.read_artifact(args["artifact_id"], version=art_ver)
         elif name == "create_task":
             data = board.create_task(
                 args["title"],
@@ -299,30 +317,38 @@ def _call_tool(board: Blackboard, name: str, args: dict[str, Any]) -> dict[str, 
             data = board.claim_task(
                 args["task_id"],
                 args["agent"],
-                lease_seconds=int(args.get("lease_seconds", 300)),
+                lease_seconds=_require_int(args.get("lease_seconds", 300), "lease_seconds"),
             )
         elif name == "complete_task":
+            art_ver = args.get("result_artifact_version")
+            if art_ver is not None:
+                art_ver = _require_int(art_ver, "result_artifact_version")
             data = board.complete_task(
                 args["task_id"],
                 args["agent"],
-                lease_token=args.get("lease_token"),
+                lease_token=args["lease_token"],
                 result_artifact_id=args.get("result_artifact_id"),
-                result_artifact_version=args.get("result_artifact_version"),
+                result_artifact_version=art_ver,
             )
         elif name == "record_verdict":
+            art_ver = args.get("artifact_version")
+            if art_ver is not None:
+                art_ver = _require_int(art_ver, "artifact_version")
             data = board.record_verdict(
                 args["thread_id"],
                 args["judge_id"],
-                bool(args["passed"]),
-                float(args["score"]),
+                _require_bool(args["passed"], "passed"),
+                args["score"],
                 args["reasons"],
                 artifact_id=args.get("artifact_id"),
-                artifact_version=args.get("artifact_version"),
+                artifact_version=art_ver,
             )
         elif name == "heartbeat":
             data = board.heartbeat(
                 args["agent"],
-                expiring_within_seconds=int(args.get("expiring_within_seconds", 60)),
+                expiring_within_seconds=_require_int(
+                    args.get("expiring_within_seconds", 60), "expiring_within_seconds"
+                ),
             )
         else:
             return _tool_result({"error": f"Unknown tool: {name}"}, is_error=True)
