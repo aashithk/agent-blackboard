@@ -81,12 +81,27 @@ For remote or folder-synced setups, see `blackboard/transports.py` (`HTTPMCPServ
 
 If no push adapter is registered for a target handle, its event stays `pending` until the agent calls `heartbeat`.
 
+## Approval inbox CLI (out-of-band human review)
+
+Approvals never run over MCP. A human inspects paused threads, verifies the hash chain, and decides from the CLI:
+
+```bash
+python3 -m blackboard inbox list --db blackboard.db
+python3 -m blackboard inbox show <thread_id> --db blackboard.db
+python3 -m blackboard verify <thread_id> --db blackboard.db
+python3 -m blackboard inbox approve <thread_id> --reviewer owner --extra-turns 6 --next-actor ag --db blackboard.db
+python3 -m blackboard inbox reject <thread_id> --reviewer owner --note "Needs revision" --db blackboard.db
+```
+
+Scrubber note: the built-in regex scrubber catches common emails, phone numbers, and API token shapes before SQLite writes. It is a seatbelt, not full DLP. See [docs/security-limits.md](docs/security-limits.md) for what it misses and how to plug in Presidio or `detect-secrets`.
+
 ## Docs
 
 - Spec: [docs/spec.md](docs/spec.md)
 - Competitors and pricing (Jan 1, 2027): [docs/competitors.md](docs/competitors.md)
 - Prior-art reuse table and novelty verdict: [docs/reuse.md](docs/reuse.md)
 - Adapter guide (<30 min setup): [docs/adapter-guide.md](docs/adapter-guide.md)
+- Security and scrubber limits: [docs/security-limits.md](docs/security-limits.md)
 - Concepts: [harness](docs/harness.md) · [heartbeat](docs/heartbeat.md) · [dreaming](docs/dreaming.md)
 - Build plan: [docs/ag-execution-steps.md](docs/ag-execution-steps.md)
 - Free 25-day agent guide: [agentowl.org](https://agentowl.org)
@@ -96,7 +111,7 @@ If no push adapter is registered for a target handle, its event stays `pending` 
 - [x] Step 1: Blackboard core (SQLite, hash chain, breakers, leases, scrubber, judge gate) + tests + competitor/reuse audit
 - [x] Step 2: MCP server over stdio + pluggable transports
 - [x] Step 3: Wake-up router (webhook retries, dead-letter queue, experimental stubs)
-- [ ] Step 4: Out-of-band approval inbox CLI + hardened scrubber limits doc
+- [x] Step 4: Out-of-band approval inbox CLI + hardened scrubber limits doc
 - [ ] Step 5: Bidirectional pika-AG demo + deterministic replay + dual-judge proof
 
 ## License
