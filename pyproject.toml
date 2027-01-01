@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-blackboard"
+version = "0.2.0"
+description = "Local-first shared blackboard and MCP relay with hashed handoffs, turn/budget breakers, and off-MCP human approvals."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Agent Blackboard Contributors" }]
+keywords = ["mcp", "ai-agents", "guardrails", "human-in-the-loop", "sqlite", "audit-log"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/aashithk/agent-blackboard"
+Guide = "https://agentowl.org"
+
+[project.scripts]
+agent-blackboard = "blackboard.cli:main"
+agent-blackboard-mcp = "blackboard.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["blackboard*"]

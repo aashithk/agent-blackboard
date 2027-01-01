@@ -27,16 +27,19 @@ Following [Delego](https://github.com/Delego-Dev/delego) (Apache-2.0), the agent
 
 - `approve_thread` and `reject_thread` are omitted from MCP `tools/list`.
 - Calling them via MCP `tools/call` returns `isError: true`.
-- **Important limits:** CLI approval (`python3 -m blackboard inbox approve|reject ...`) relies on OS and shell isolation. An agent with shell access on the same machine can invoke the CLI unless blocked by user/container permissions. Likewise, Python `AgentAdapter` subclasses receive the local `Blackboard` object directly, so connect untrusted agents over MCP instead.
+- **Important limits:** CLI approval (`agent-blackboard inbox approve|reject ...`) and the Web Approval Console (`agent-blackboard ui`) rely on OS and network isolation. An agent with shell access on the same machine can invoke the CLI unless blocked by user or container permissions. Likewise, Python `AgentAdapter` subclasses receive the local `Blackboard` object directly, so connect untrusted agents over MCP instead.
+- **Web Approval Console controls:** `agent-blackboard ui` binds to `127.0.0.1` by default, sets a per-response nonce `Content-Security-Policy` (`default-src 'none'`, no `'unsafe-inline'`, `frame-ancestors 'none'`, `base-uri 'none'`, `connect-src 'self'`) and `nosniff` headers, rejects cross-origin `POST` requests, requires a random `X-CSRF-Token` on every state change, and supports an optional shared Bearer token (`BLACKBOARD_ADMIN_TOKEN`) with a browser token prompt when exposed behind HTTPS. Note that when `BLACKBOARD_ADMIN_TOKEN` is unset, any process with loopback HTTP access on the same machine can fetch `csrf_token` from `/api/overview` and post approvals.
 
-## 3. Hash chain scope
+## 3. Hash chain scope and optional HMAC signing
 
-Messages, verdicts, and approvals share one SHA-256 hash chain per thread (`prev_hash` -> `entry_hash`) and pin every referenced artifact's `content_sha256`. Running `python3 -m blackboard verify <thread_id>` detects edits or missing rows inside SQLite.
+Messages, verdicts, and approvals share one SHA-256 hash chain per thread (`prev_hash` -> `entry_hash`) and pin every referenced artifact's `content_sha256`. Running `agent-blackboard verify <thread_id>` detects edits or missing rows inside SQLite.
 
-**Limit:** v1 hash chains are unsigned (no cryptographic signing keys). Anyone with direct write access to the SQLite file could rewrite the entire chain from turn 1 unless you export thread snapshots (messages, verdicts, approvals, and artifacts) to an append-only backup or Git history.
+**Default unsigned mode:** Without a signing key, anyone with direct write access to the SQLite file could rewrite the entire chain from turn 1 unless you export snapshots or audit bundles elsewhere.
 
-## 4. Wake-up and HTTP transport limits
+**Optional HMAC-SHA256 mode:** Set `BLACKBOARD_SIGNING_KEY` (or pass `signing_key=` to `Blackboard(...)`) to write an `entry_sig` HMAC-SHA256 tag on every message, verdict, and approval, plus `bundle_hmac_sha256` on exported audit bundles. Keep the key outside the agent runtime so an agent with DB write access cannot forge a valid rewritten chain. Pass `--require-signature` to `agent-blackboard verify` to fail whenever signatures are absent or unverified. Note: HMAC tags cover message, verdict, and approval entries, not mutable `threads` metadata (`title`, `max_turns`, `budget_usd`) or `tasks` rows.
 
-- **Official in v1:** `WebhookWakeAdapter` (HTTP POST with `Idempotency-Key`, retries, dead-letter JSONL) and `heartbeat(agent)` pull check-in. If you run two routers concurrently against one DB, deduplicate on the receiver side with `Idempotency-Key`.
+## 4. Wake-up, Drive sync, and HTTP transport limits
+
+- **Official in v0.2:** `WebhookWakeAdapter` (HTTP POST with `Idempotency-Key`, retries, dead-letter JSONL), `heartbeat(agent)` pull check-in, and `GoogleDriveSyncTransport` (hash-verified JSON snapshots with `in_reply_to_hash` conflict checking wrapping a preinstalled `gdrive` CLI binary supporting `mutate upload`/`update` and `readonly info --json`/`download --out`; tested with a stubbed runner in unit tests and verified live). If you run two routers concurrently against one DB, deduplicate on the receiver side with `Idempotency-Key`.
 - **Unofficial / experimental stubs:** `SlackMentionWakeAdapter` and `WhatsAppWakeAdapter` raise `NotImplementedError` unless `dry_run=True`. Never rely on them as guaranteed delivery; fall back to `heartbeat`.
 - **Local HTTP defaults:** `HTTPMCPServer` binds to `127.0.0.1`, caps request bodies at 1 MiB, requires `Content-Type: application/json`, blocks browser `Origin` requests when no `auth_token` is set, and accepts an optional shared Bearer token (`BLACKBOARD_TOKEN`). Put it behind HTTPS and real auth before exposing it beyond localhost.

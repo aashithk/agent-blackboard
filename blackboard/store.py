@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -121,11 +123,20 @@ class Blackboard:
         *,
         scrubber: Scrubber | None = None,
         clock: Callable[[], float] = time.time,
+        signing_key: str | None = None,
+        use_env_signing_key: bool = False,
     ) -> None:
         self.db_path = str(db_path)
         self.scrubber: Scrubber = scrubber if scrubber is not None else DefaultRegexScrubber()
         self.clock = clock
         self._lock = threading.RLock()
+        resolved_key = signing_key
+        if resolved_key is None and use_env_signing_key:
+            env_key = os.environ.get("BLACKBOARD_SIGNING_KEY")
+            resolved_key = env_key if env_key else None
+        if resolved_key is not None and not resolved_key.strip():
+            raise ValidationError("signing_key cannot be empty or whitespace.")
+        self._signing_key: bytes | None = resolved_key.encode("utf-8") if resolved_key is not None else None
 
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -173,6 +184,7 @@ class Blackboard:
                 budget_usd REAL NOT NULL DEFAULT 1.0,
                 spent_usd REAL NOT NULL DEFAULT 0.0,
                 requires_judge_pass INTEGER NOT NULL DEFAULT 0,
+                signed INTEGER NOT NULL DEFAULT 0,
                 chain_seq INTEGER NOT NULL DEFAULT 0,
                 head_hash TEXT NOT NULL DEFAULT 'GENESIS',
                 created_at REAL NOT NULL,
@@ -199,6 +211,7 @@ class Blackboard:
                 status_after TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL,
+                entry_sig TEXT,
                 created_at REAL NOT NULL,
                 schema_version TEXT NOT NULL DEFAULT '1.0'
             );
@@ -244,6 +257,7 @@ class Blackboard:
                 reasons_json TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL,
+                entry_sig TEXT,
                 redaction_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL
             );
@@ -261,6 +275,7 @@ class Blackboard:
                 status_after TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL,
+                entry_sig TEXT,
                 redaction_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL
             );
@@ -285,6 +300,31 @@ class Blackboard:
             );
             """
         )
+        # Safe migrations for pre-signing SQLite databases.
+        self._ensure_column("threads", "signed", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column("messages", "entry_sig", "TEXT")
+        self._ensure_column("verdicts", "entry_sig", "TEXT")
+        self._ensure_column("approvals", "entry_sig", "TEXT")
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        with self._lock:
+            cols = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in cols:
+                try:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" not in str(exc).lower():
+                        raise
+
+    @property
+    def is_signed(self) -> bool:
+        """True when an HMAC-SHA256 signing key is configured on this instance."""
+        return self._signing_key is not None
+
+    def _sign_hash(self, value: str) -> str | None:
+        if self._signing_key is None:
+            return None
+        return hmac.new(self._signing_key, value.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _scrub(self, text: str) -> tuple[str, int]:
         return self.scrubber.scrub(text)
@@ -348,8 +388,8 @@ class Blackboard:
                     """
                     INSERT INTO threads (
                         thread_id, title, status, max_turns, turns, budget_usd, spent_usd,
-                        requires_judge_pass, chain_seq, head_hash, created_at, updated_at, schema_version
-                    ) VALUES (?, ?, 'open', ?, 0, ?, 0.0, ?, 0, ?, ?, ?, ?)
+                        requires_judge_pass, signed, chain_seq, head_hash, created_at, updated_at, schema_version
+                    ) VALUES (?, ?, 'open', ?, 0, ?, 0.0, ?, ?, 0, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -357,6 +397,7 @@ class Blackboard:
                         max_turns,
                         budget_f,
                         1 if requires_judge_pass else 0,
+                        1 if self._signing_key is not None else 0,
                         GENESIS_HASH,
                         now,
                         now,
@@ -384,6 +425,7 @@ class Blackboard:
         row = self._get_thread_row(thread_id)
         d = dict(row)
         d["requires_judge_pass"] = bool(d["requires_judge_pass"])
+        d["signed"] = bool(d["signed"])
         return d
 
     def _get_artifact_row(self, artifact_id: str, version: int | None = None) -> sqlite3.Row:
@@ -701,13 +743,14 @@ class Blackboard:
                     "reasons": scrubbed_reasons,
                 }
                 entry_hash = _verdict_entry_hash(prev_hash, verdict_data)
+                entry_sig = self._sign_hash(entry_hash)
 
                 cur = self._conn.execute(
                     """
                     INSERT INTO verdicts (
                         thread_id, chain_seq, judge_id, artifact_id, artifact_version, artifact_sha256,
-                        passed, score, reasons_json, prev_hash, entry_hash, redaction_count, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        passed, score, reasons_json, prev_hash, entry_hash, entry_sig, redaction_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -721,6 +764,7 @@ class Blackboard:
                         json.dumps(scrubbed_reasons, ensure_ascii=True),
                         prev_hash,
                         entry_hash,
+                        entry_sig,
                         redactions,
                         now,
                     ),
@@ -740,6 +784,7 @@ class Blackboard:
             **verdict_data,
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
+            "entry_sig": entry_sig,
             "redaction_count": redactions,
             "created_at": now,
         }
@@ -858,14 +903,15 @@ class Blackboard:
                     "schema_version": SCHEMA_VERSION,
                 }
                 entry_hash = _message_entry_hash(prev_hash, msg_data)
+                entry_sig = self._sign_hash(entry_hash)
 
                 cur = self._conn.execute(
                     """
                     INSERT INTO messages (
                         thread_id, chain_seq, turn_number, author, body, next_actor, action_type,
                         artifact_id, artifact_version, artifact_sha256, lease_token, judge_verdict_id,
-                        cost_usd, redaction_count, status_after, prev_hash, entry_hash, created_at, schema_version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        cost_usd, redaction_count, status_after, prev_hash, entry_hash, entry_sig, created_at, schema_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -885,6 +931,7 @@ class Blackboard:
                         new_status,
                         prev_hash,
                         entry_hash,
+                        entry_sig,
                         now,
                         SCHEMA_VERSION,
                     ),
@@ -922,6 +969,7 @@ class Blackboard:
                         "status_after": new_status,
                         "approval_reason": approval_reason,
                         "entry_hash": entry_hash,
+                        "entry_sig": entry_sig,
                     },
                     now=now,
                 )
@@ -937,6 +985,7 @@ class Blackboard:
             "redaction_count": redactions,
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
+            "entry_sig": entry_sig,
             "approval_reason": approval_reason,
             "spent_usd": new_spent,
             "budget_usd": budget_usd,
@@ -1064,14 +1113,15 @@ class Blackboard:
                     "status_after": status_after,
                 }
                 entry_hash = _approval_entry_hash(prev_hash, approval_data)
+                entry_sig = self._sign_hash(entry_hash)
 
                 cur = self._conn.execute(
                     """
                     INSERT INTO approvals (
                         thread_id, chain_seq, decision, reviewer, note, extra_turns,
-                        extra_budget_usd, next_actor, status_after, prev_hash, entry_hash,
+                        extra_budget_usd, next_actor, status_after, prev_hash, entry_hash, entry_sig,
                         redaction_count, created_at
-                    ) VALUES (?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, 'approved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -1084,6 +1134,7 @@ class Blackboard:
                         status_after,
                         prev_hash,
                         entry_hash,
+                        entry_sig,
                         redactions,
                         now,
                     ),
@@ -1114,6 +1165,7 @@ class Blackboard:
                             "reviewer": clean_reviewer,
                             "next_actor": clean_next,
                             "entry_hash": entry_hash,
+                            "entry_sig": entry_sig,
                         },
                         now=now,
                     )
@@ -1129,6 +1181,7 @@ class Blackboard:
             "budget_usd": new_budget,
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
+            "entry_sig": entry_sig,
             "redaction_count": redactions,
             "outbox_event": event,
             "created_at": now,
@@ -1163,14 +1216,15 @@ class Blackboard:
                     "status_after": status_after,
                 }
                 entry_hash = _approval_entry_hash(prev_hash, approval_data)
+                entry_sig = self._sign_hash(entry_hash)
 
                 cur = self._conn.execute(
                     """
                     INSERT INTO approvals (
                         thread_id, chain_seq, decision, reviewer, note, extra_turns,
-                        extra_budget_usd, next_actor, status_after, prev_hash, entry_hash,
+                        extra_budget_usd, next_actor, status_after, prev_hash, entry_hash, entry_sig,
                         redaction_count, created_at
-                    ) VALUES (?, ?, 'rejected', ?, ?, 0, 0.0, NULL, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, 'rejected', ?, ?, 0, 0.0, NULL, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
@@ -1180,6 +1234,7 @@ class Blackboard:
                         status_after,
                         prev_hash,
                         entry_hash,
+                        entry_sig,
                         redactions,
                         now,
                     ),
@@ -1205,11 +1260,12 @@ class Blackboard:
             **approval_data,
             "prev_hash": prev_hash,
             "entry_hash": entry_hash,
+            "entry_sig": entry_sig,
             "redaction_count": redactions,
             "created_at": now,
         }
 
-    def _verify_chain_unlocked(self, thread_id: str) -> dict[str, Any]:
+    def _verify_chain_unlocked(self, thread_id: str, *, require_signature: bool = False) -> dict[str, Any]:
         thread = self._get_thread_row(thread_id)
         msgs = [
             dict(r)
@@ -1242,6 +1298,13 @@ class Blackboard:
             combined.append((int(a["chain_seq"]), "approval", a))
         combined.sort(key=lambda item: item[0])
 
+        thread_signed = bool(thread["signed"]) or any(row.get("entry_sig") for _, _, row in combined)
+        signatures_verified: bool | None = None
+        if self._signing_key is not None:
+            signatures_verified = True
+        elif thread_signed:
+            signatures_verified = False
+
         expected_prev = GENESIS_HASH
         expected_seq = 1
         for seq, kind, row in combined:
@@ -1249,12 +1312,16 @@ class Blackboard:
                 return {
                     "valid": False,
                     "checked_entries": expected_seq - 1,
+                    "signed": thread_signed,
+                    "signatures_verified": signatures_verified,
                     "error": f"Sequence gap: expected {expected_seq}, got {seq}.",
                 }
             if row["prev_hash"] != expected_prev:
                 return {
                     "valid": False,
                     "checked_entries": expected_seq - 1,
+                    "signed": thread_signed,
+                    "signatures_verified": signatures_verified,
                     "error": f"Broken prev_hash at seq {seq}.",
                 }
             if kind == "message":
@@ -1268,12 +1335,16 @@ class Blackboard:
                         return {
                             "valid": False,
                             "checked_entries": expected_seq - 1,
+                            "signed": thread_signed,
+                            "signatures_verified": signatures_verified,
                             "error": f"Missing artifact {row['artifact_id']} v{row['artifact_version']} at seq {seq}.",
                         }
                     if art["content_sha256"] != row["artifact_sha256"] or _sha256_text(art["content"]) != row["artifact_sha256"]:
                         return {
                             "valid": False,
                             "checked_entries": expected_seq - 1,
+                            "signed": thread_signed,
+                            "signatures_verified": signatures_verified,
                             "error": f"Artifact hash mismatch at seq {seq} for {row['artifact_id']} v{row['artifact_version']}.",
                         }
             elif kind == "verdict":
@@ -1287,12 +1358,16 @@ class Blackboard:
                         return {
                             "valid": False,
                             "checked_entries": expected_seq - 1,
+                            "signed": thread_signed,
+                            "signatures_verified": signatures_verified,
                             "error": f"Missing artifact {row['artifact_id']} v{row['artifact_version']} for verdict at seq {seq}.",
                         }
                     if art["content_sha256"] != row["artifact_sha256"] or _sha256_text(art["content"]) != row["artifact_sha256"]:
                         return {
                             "valid": False,
                             "checked_entries": expected_seq - 1,
+                            "signed": thread_signed,
+                            "signatures_verified": signatures_verified,
                             "error": f"Artifact hash mismatch for verdict at seq {seq}.",
                         }
             else:
@@ -1302,8 +1377,21 @@ class Blackboard:
                 return {
                     "valid": False,
                     "checked_entries": expected_seq - 1,
+                    "signed": thread_signed,
+                    "signatures_verified": signatures_verified,
                     "error": f"Tampered {kind} entry_hash at seq {seq}.",
                 }
+            if self._signing_key is not None:
+                expected_sig = self._sign_hash(recomputed) or ""
+                actual_sig = row.get("entry_sig") or ""
+                if not hmac.compare_digest(actual_sig, expected_sig):
+                    return {
+                        "valid": False,
+                        "checked_entries": expected_seq - 1,
+                        "signed": thread_signed,
+                        "signatures_verified": False,
+                        "error": f"Invalid or missing HMAC signature on {kind} at seq {seq}.",
+                    }
             expected_prev = recomputed
             expected_seq += 1
 
@@ -1311,22 +1399,47 @@ class Blackboard:
             return {
                 "valid": False,
                 "checked_entries": len(combined),
+                "signed": thread_signed,
+                "signatures_verified": signatures_verified,
                 "error": "Thread head_hash or chain_seq does not match ledger.",
+            }
+
+        if require_signature and (self._signing_key is None or not thread_signed):
+            return {
+                "valid": False,
+                "checked_entries": len(combined),
+                "signed": thread_signed,
+                "signatures_verified": False,
+                "error": "Thread is HMAC-signed; signing_key is required to verify signatures."
+                if thread_signed
+                else "Thread is not HMAC-signed.",
+            }
+        if thread_signed and self._signing_key is None:
+            return {
+                "valid": True,
+                "checked_entries": len(combined),
+                "head_hash": expected_prev,
+                "signed": True,
+                "signatures_verified": False,
+                "signature_status": "unverified_no_key",
             }
 
         return {
             "valid": True,
             "checked_entries": len(combined),
             "head_hash": expected_prev,
+            "signed": thread_signed,
+            "signatures_verified": signatures_verified,
+            "signature_status": "verified" if signatures_verified else "unsigned",
         }
 
-    def verify_thread_chain(self, thread_id: str) -> dict[str, Any]:
-        """Recompute SHA-256 chain links across messages, verdicts, and approvals."""
+    def verify_thread_chain(self, thread_id: str, *, require_signature: bool = False) -> dict[str, Any]:
+        """Recompute SHA-256 chain links (and HMAC-SHA256 signatures when configured)."""
         tid = self._require_text(thread_id, "thread_id")
         with self._lock:
             self._conn.execute("BEGIN")
             try:
-                result = self._verify_chain_unlocked(tid)
+                result = self._verify_chain_unlocked(tid, require_signature=require_signature)
             finally:
                 self._conn.execute("COMMIT")
         return result
@@ -1385,8 +1498,52 @@ class Blackboard:
         for r in rows:
             d = dict(r)
             d["requires_judge_pass"] = bool(d["requires_judge_pass"])
+            d["signed"] = bool(d["signed"])
             out.append(d)
         return out
+
+    def list_artifacts(self, *, thread_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if thread_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM artifacts ORDER BY artifact_id ASC, version ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM artifacts WHERE thread_id = ? ORDER BY artifact_id ASC, version ASC",
+                    (thread_id,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def export_audit_bundle(self, thread_id: str) -> dict[str, Any]:
+        """Export a self-contained, hash-checked JSON audit bundle for one thread."""
+        snapshot = self.read_thread(thread_id)
+        artifacts_by_key: dict[str, dict[str, Any]] = {}
+        for art in self.list_artifacts(thread_id=thread_id):
+            artifacts_by_key[f"{art['artifact_id']}@{art['version']}"] = art
+        for msg in snapshot["messages"]:
+            if msg["artifact_id"] is not None:
+                key = f"{msg['artifact_id']}@{msg['artifact_version']}"
+                if key not in artifacts_by_key:
+                    artifacts_by_key[key] = self.read_artifact(msg["artifact_id"], msg["artifact_version"])
+        tasks = self.list_tasks(thread_id=thread_id)
+        body = {
+            "schema_version": SCHEMA_VERSION,
+            "exported_at": _format_utc(self.clock()),
+            "thread": snapshot["thread"],
+            "messages": snapshot["messages"],
+            "verdicts": snapshot["verdicts"],
+            "approvals": snapshot["approvals"],
+            "tasks": tasks,
+            "artifacts": sorted(artifacts_by_key.values(), key=lambda a: (a["artifact_id"], int(a["version"]))),
+            "chain_verification": snapshot["chain_verification"],
+        }
+        bundle_sha = _sha256_text(_canonical_json(body))
+        bundle: dict[str, Any] = {**body, "bundle_sha256": bundle_sha}
+        sig = self._sign_hash(bundle_sha)
+        if sig is not None:
+            bundle["bundle_hmac_sha256"] = sig
+        return bundle
 
     def list_tasks(self, *, thread_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any, TextIO
 
@@ -17,7 +18,7 @@ from .store import Blackboard
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "agent-blackboard"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.2.0"
 
 FORBIDDEN_MCP_TOOLS = frozenset({"approve_thread", "reject_thread"})
 
@@ -397,9 +398,15 @@ class MCPStdioServer:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Agent Blackboard MCP server over stdio.")
     parser.add_argument("--db", default="blackboard.db", help="Path to SQLite database file.")
+    parser.add_argument(
+        "--signing-key-env",
+        default="BLACKBOARD_SIGNING_KEY",
+        help="Environment variable holding optional HMAC-SHA256 signing key.",
+    )
     args = parser.parse_args(argv)
+    signing_key = (os.environ.get(args.signing_key_env) or "").strip() or None
 
-    with Blackboard(args.db) as board:
+    with Blackboard(args.db, signing_key=signing_key) as board:
         MCPStdioServer(board).serve_forever()
     return 0
 

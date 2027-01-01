@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit, integration, and adversarial tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run bidirectional demo and replay verifier
+        run: |
+          python3 examples/demo.py --no-write
+          python3 examples/replay.py examples/demo_transcript.json
+
+      - name: Run quality and link hygiene check
+        run: python3 scripts/quality_judge.py
+
+      - name: Verify isolated wheel build and CLI install
+        run: |
+          python3 -m pip install --upgrade pip build
+          python3 -m build --outdir /tmp/bb-dist
+          python3 -m venv /tmp/bb-venv
+          /tmp/bb-venv/bin/pip install --no-deps /tmp/bb-dist/*.whl
+          /tmp/bb-venv/bin/agent-blackboard --help
+          /tmp/bb-venv/bin/agent-blackboard ui --help
+          /tmp/bb-venv/bin/agent-blackboard-mcp --help
