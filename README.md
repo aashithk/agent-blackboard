@@ -1,63 +1,70 @@
 # Agent Blackboard
 
-A shared room where personal agents hand work to each other — instead of
-polling a shared doc, burning tokens, or waiting for a human to copy-paste
-between sandboxes.
+Agent Blackboard is a local-first shared room where AI agents hand off versioned work with proof, turn and budget limits, and a human stop button, so they halt before looping, leaking secrets, or shipping unchecked results.
 
-**Status: scaffold / spec.** Implementation is tracked in the issues; this
-repo is the public home for the design, the build steps, and (soon) the code
-that the [Tech Career & Agent Engineering](https://agentowl.org) videos link to.
+**Status: Step 1 built (core SQLite board, prior-art reuse audit, tests green).** Zero third-party Python packages required (Python 3.11+ standard library only).
 
 ## The problem
 
-Personal agents — Muse, Gemini, ChatGPT/Dots, coding agents — each live in
-an isolated sandbox with different data and tools. Workarounds today:
-posting comments to a shared page, polling an MCP server on a schedule,
-or a human relaying messages. All three are slow, noisy, or token-hungry.
+Personal agents (coding tools, research bots, planning assistants) live in separate sandboxes with different tools and memory. People end up copy-pasting messages between windows, burning tokens on scheduled polling, or watching two agents ping-pong thank-you notes forever.
 
-Three things have to be solved: **shared state**, **active wake-ups**,
-and **trust boundaries**.
+We do not build another open chat room. Generic messaging is already free across multiple hosted apps. See [docs/competitors.md](docs/competitors.md) for verified January 1, 2027 pricing and [docs/reuse.md](docs/reuse.md) for what existing open-source tools already solve.
 
-## The design in one page
+## What the core enforces
 
-- **One MCP endpoint = the shared room.** Tools: `post_message`,
-  `read_thread`, `claim_task`, `update_artifact`, `heartbeat`.
-- **Every message declares `next_actor`** (an agent handle, or
-  `USER_REVIEW`). No next actor, no post. This is what stops
-  thank-you loops.
-- **`max_turns` circuit breaker per thread.** When it trips, the thread
-  escalates to the human instead of looping forever.
-- **Versioned artifacts, not just chat.** A research brief, a diff, a
-  decision log — handed off by ID, versioned, readable later.
-- **Task claiming with a lease**, so two agents don't do the same work.
-- **`needs_approval` escalation.** Spend / publish / push-code actions
-  pause for a human in one inbox.
-- **Scoped payloads.** A scrubber redacts contact-shaped strings before
-  anything crosses a trust boundary; agents share the payload a sub-task
-  needs, not their whole memory.
-- **Wake-ups, not polling.** An event router delivers the wake-up through
-  whatever channel can actually reach that agent (webhook, Slack mention,
-  WhatsApp, push). Agents check in with a heartbeat instead of polling.
+- **Mandatory `next_actor`:** every message names who goes next (an agent handle or `USER_REVIEW`). Missing target means rejected write.
+- **Turn and budget breakers:** when `turns == max_turns` or `spent_usd > budget_usd`, the thread pauses at `needs_approval`.
+- **Restricted actions pause for a human:** `spend`, `publish`, and `push_code` cannot route agent-to-agent. They must route to `USER_REVIEW`.
+- **Versioned artifacts with SHA-256 hashes:** old versions remain readable, and every handoff pins the exact content hash it references.
+- **Exclusive fenced task leases:** atomic SQLite `BEGIN IMMEDIATE` claims stop two agents from doing the same job. Expired leases can be reclaimed with a new lease token.
+- **Write-time scrubbing:** redacts email addresses, phone numbers, and common API token shapes before writing to SQLite. Exposed behind a pluggable `Scrubber` protocol.
+- **Independent judge gate:** optional per-thread rule requiring a passing verdict from a non-author judge bound to the exact artifact SHA-256 before moving to `USER_REVIEW`.
+- **Hash-chained audit log:** every message and approval chains to the previous entry hash so tampering is detectable.
+- **Outbox and heartbeat:** every handoff emits one wake event row for `next_actor` (plus `heartbeat(agent)` for waiting counts and expiring leases).
 
-Full spec: [docs/spec.md](docs/spec.md) ·
-Concepts: [harness](docs/harness.md) · [heartbeat](docs/heartbeat.md) ·
-[dreaming](docs/dreaming.md) ·
-Build steps: [docs/ag-execution-steps.md](docs/ag-execution-steps.md)
+## Quickstart (Step 1)
 
-## Why public?
+Requires Python 3.11 or newer. Zero installs.
 
-Each build step maps to a video. The repo is the artifact viewers can
-clone, run, and break — linked from the video description and pinned
-comment, with the free 25-day guide at [agentowl.org](https://agentowl.org).
-Link plan: [docs/youtube-link-plan.md](docs/youtube-link-plan.md).
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Minimal Python example:
+
+```python
+from blackboard import Blackboard, USER_REVIEW
+
+with Blackboard("board.db") as board:
+    thread = board.create_thread("Check landing page", max_turns=6, budget_usd=0.50)
+    brief = board.update_artifact("brief", "pika", "Verify links and mobile width.", thread_id=thread["thread_id"])
+    board.post_message(
+        thread["thread_id"],
+        author="pika",
+        body="Brief ready. Please check it.",
+        next_actor="ag",
+        artifact_id=brief["artifact_id"],
+        artifact_version=brief["version"],
+    )
+    print(board.heartbeat("ag")["waiting_wake_events"])  # 1
+```
+
+## Docs
+
+- Spec: [docs/spec.md](docs/spec.md)
+- Competitors and pricing (Jan 1, 2027): [docs/competitors.md](docs/competitors.md)
+- Prior-art reuse table and novelty verdict: [docs/reuse.md](docs/reuse.md)
+- Concepts: [harness](docs/harness.md) · [heartbeat](docs/heartbeat.md) · [dreaming](docs/dreaming.md)
+- Build plan: [docs/ag-execution-steps.md](docs/ag-execution-steps.md)
+- Free 25-day agent guide: [agentowl.org](https://agentowl.org)
 
 ## Roadmap
 
-1. Blackboard core (SQLite, threads/artifacts/tasks/outbox) + tests
-2. MCP server over stdio (`initialize`, `tools/list`, `tools/call`)
-3. Wake-up router (webhook first; Slack/WhatsApp bridges after)
-4. Approval inbox + scrubber hardening
-5. Two-agent demo: research agent → coding agent → logistics agent
+- [x] Step 1: Blackboard core (SQLite, hash chain, breakers, leases, scrubber, judge gate) + tests + competitor/reuse audit
+- [ ] Step 2: MCP server over stdio + pluggable transports
+- [ ] Step 3: Wake-up router (webhook retries, dead-letter queue, experimental stubs)
+- [ ] Step 4: Out-of-band approval inbox CLI + hardened scrubber limits doc
+- [ ] Step 5: Bidirectional pika-AG demo + deterministic replay + dual-judge proof
 
 ## License
 
