@@ -1,4 +1,4 @@
-"""Out-of-band human approval inbox (intentionally not exposed over MCP)."""
+"""Human approval inbox (not exposed over MCP)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,15 @@ class ApprovalInbox:
         for thread in self.board.list_threads(status="needs_approval"):
             snapshot = self.board.read_thread(thread["thread_id"])
             latest_msg = snapshot["messages"][-1] if snapshot["messages"] else None
-            latest_verdict = snapshot["verdicts"][-1] if snapshot["verdicts"] else None
+            matched_verdict = None
+            if latest_msg and latest_msg["artifact_id"] is not None:
+                for v in reversed(snapshot["verdicts"]):
+                    if (
+                        v["artifact_id"] == latest_msg["artifact_id"]
+                        and v["artifact_sha256"] == latest_msg["artifact_sha256"]
+                    ):
+                        matched_verdict = v
+                        break
             items.append(
                 {
                     "thread_id": thread["thread_id"],
@@ -34,12 +42,12 @@ class ApprovalInbox:
                     "latest_artifact_sha256": latest_msg["artifact_sha256"] if latest_msg else None,
                     "latest_verdict": (
                         {
-                            "verdict_id": latest_verdict["verdict_id"],
-                            "judge_id": latest_verdict["judge_id"],
-                            "passed": latest_verdict["passed"],
-                            "score": latest_verdict["score"],
+                            "verdict_id": matched_verdict["verdict_id"],
+                            "judge_id": matched_verdict["judge_id"],
+                            "passed": matched_verdict["passed"],
+                            "score": matched_verdict["score"],
                         }
-                        if latest_verdict
+                        if matched_verdict
                         else None
                     ),
                     "chain_valid": snapshot["chain_verification"]["valid"],

@@ -168,6 +168,58 @@ class WakeRouterTests(unittest.TestCase):
         slack_dry.deliver({"event_key": "k3", "target": "ag"})
         self.assertEqual(len(slack_dry.stub_log), 1)
 
+    def test_unrouted_events_never_starve_routed_webhook_and_attempts_are_exact(self) -> None:
+        import http.client
+        from blackboard.router import WakeAdapter
+
+        class _FlakyDropAdapter(WakeAdapter):
+            official = True
+            status_label = "official"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            @property
+            def name(self) -> str:
+                return "drop_then_ok"
+
+            def deliver(self, event: dict) -> None:
+                self.calls += 1
+                if self.calls == 1:
+                    raise http.client.RemoteDisconnected("connection dropped")
+
+        receiver = _WebhookRecorder(fail_first=2)
+        try:
+            thread = self.board.create_thread("Starvation check", max_turns=100)
+            for i in range(55):
+                self.board.post_message(thread["thread_id"], "pika", f"Unrouted {i}", next_actor="sleepy_bot")
+            self.board.post_message(thread["thread_id"], "pika", "Routed urgent", next_actor="ag")
+
+            router = WakeRouter(
+                self.board,
+                routes={"ag": WebhookWakeAdapter(receiver.url)},
+                dead_letter_path=self.dlq_path,
+                max_retries=3,
+                sleep_fn=lambda _: None,
+            )
+            summary = router.drain_once(limit=50)
+            self.assertEqual(summary["delivered"], 1)
+            self.assertEqual(summary["skipped_heartbeat"], 55)
+            self.assertEqual(len(receiver.received), 1)
+
+            ag_events = [e for e in self.board.get_outbox_events() if e["target"] == "ag"]
+            self.assertEqual(ag_events[0]["attempts"], 3)
+
+            t2 = self.board.create_thread("Drop check", max_turns=4)
+            self.board.post_message(t2["thread_id"], "pika", "Drop once", next_actor="flaky")
+            drop_adapter = _FlakyDropAdapter()
+            router2 = WakeRouter(self.board, routes={"flaky": drop_adapter}, sleep_fn=lambda _: None)
+            s2 = router2.drain_once()
+            self.assertEqual(s2["delivered"], 1)
+            self.assertEqual(drop_adapter.calls, 2)
+        finally:
+            receiver.close()
+
 
 if __name__ == "__main__":
     unittest.main()

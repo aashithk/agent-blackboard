@@ -158,6 +158,49 @@ class ApprovalInboxAndScrubberTests(unittest.TestCase):
             self.assertEqual(msg["redaction_count"], 0)
             self.assertEqual(msg["body"], sample)
 
+    def test_bare_token_and_quoted_secret_with_spaces_are_scrubbed(self) -> None:
+        raw_tok = "FAKE_TOKEN_123456"
+        raw_pass = "my fake secret pass"
+        with Blackboard(self.db_path) as board:
+            t = board.create_thread("Inline token check")
+            msg = board.post_message(
+                t["thread_id"],
+                "pika",
+                f'token={raw_tok} password="{raw_pass}"',
+                next_actor="ag",
+            )
+            self.assertEqual(msg["redaction_count"], 2)
+            board.wal_checkpoint()
+        raw_bytes = self.db_path.read_bytes()
+        self.assertNotIn(raw_tok.encode("utf-8"), raw_bytes)
+        self.assertNotIn(raw_pass.encode("utf-8"), raw_bytes)
+
+    def test_readonly_cli_does_not_create_empty_db_and_inbox_matches_verdict_hash(self) -> None:
+        from blackboard.inbox import ApprovalInbox
+
+        missing_db = Path(self.tmpdir.name) / "does_not_exist.db"
+        res = _run_cli("inbox", "list", "--db", str(missing_db))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(missing_db.exists())
+
+        with Blackboard(self.db_path) as board:
+            t = board.create_thread("Verdict pairing", max_turns=6)
+            tid = t["thread_id"]
+            a1 = board.update_artifact("draft", "ag", "Draft v1", thread_id=tid)
+            board.record_verdict(tid, "judge", True, 9.0, "OK", artifact_id=a1["artifact_id"], artifact_version=1)
+            a2 = board.update_artifact("draft", "ag", "Draft v2 unjudged", thread_id=tid)
+            board.post_message(
+                tid,
+                "ag",
+                "Sending v2 without new verdict",
+                next_actor=USER_REVIEW,
+                artifact_id=a2["artifact_id"],
+                artifact_version=2,
+            )
+            pending = ApprovalInbox(board).list_pending()
+            self.assertEqual(len(pending), 1)
+            self.assertIsNone(pending[0]["latest_verdict"])
+
 
 if __name__ == "__main__":
     unittest.main()

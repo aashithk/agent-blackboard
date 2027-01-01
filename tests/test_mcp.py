@@ -217,6 +217,85 @@ class MCPAndTransportTests(unittest.TestCase):
         )
         self.assertIn("needs_approval", proc.stdout)
 
+    def test_mcp_strict_types_and_http_guards(self) -> None:
+        client = StdioMCPClient(self.db_path)
+        try:
+            client.request("initialize", {"clientInfo": {"name": "strict-test"}})
+            client.notify("notifications/initialized")
+
+            # String "false" must NOT coerce to True.
+            self.assertTrue(
+                client.call_tool("create_thread", {"title": "Bad bool", "requires_judge_pass": "false"})["result"]["isError"]
+            )
+            self.assertTrue(
+                client.call_tool("create_thread", {"title": "Bool max_turns", "max_turns": True})["result"]["isError"]
+            )
+            self.assertTrue(
+                client.call_tool("create_thread", {"title": "Inf budget", "budget_usd": "inf"})["result"]["isError"]
+            )
+            # Non-dict arguments list must fail cleanly instead of turning into {}.
+            bad_args = client.request("tools/call", {"name": "create_thread", "arguments": []})
+            self.assertTrue(bad_args["result"]["isError"])
+
+            t = client.call_tool("create_thread", {"title": "Strict thread", "requires_judge_pass": True})
+            tid = t["result"]["structuredContent"]["thread_id"]
+            client.call_tool("update_artifact", {"artifact_id": "a", "author": "pika", "content": "draft", "thread_id": tid})
+            self.assertTrue(
+                client.call_tool(
+                    "record_verdict",
+                    {"thread_id": tid, "judge_id": "judge", "passed": "false", "score": 1.0, "reasons": "fail", "artifact_id": "a"},
+                )["result"]["isError"]
+            )
+            self.assertTrue(
+                client.call_tool(
+                    "record_verdict",
+                    {"thread_id": tid, "judge_id": "judge", "passed": False, "score": "nan", "reasons": "fail", "artifact_id": "a"},
+                )["result"]["isError"]
+            )
+        finally:
+            client.close()
+
+        with Blackboard(self.db_path) as board:
+            server = HTTPMCPServer(board, port=0, auth_token=None, max_body_bytes=64)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # Browser Origin header without token -> 403.
+                req_origin = urllib.request.Request(
+                    server.url,
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"Content-Type": "application/json", "Origin": "https://evil.example.invalid"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_origin, timeout=5)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # Non-JSON Content-Type -> 415.
+                req_ctype = urllib.request.Request(
+                    server.url,
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                    headers={"Content-Type": "text/plain"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_ctype, timeout=5)
+                self.assertEqual(ctx.exception.code, 415)
+
+                # Oversized body -> 413.
+                req_big = urllib.request.Request(
+                    server.url,
+                    data=b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + b"x" * 100 + b'"}',
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_big, timeout=5)
+                self.assertEqual(ctx.exception.code, 413)
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,15 @@
-"""SQLite WAL blackboard core with hash-chained proof-carrying handoffs."""
+"""SQLite WAL blackboard core with hash-chained handoffs."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -23,6 +25,7 @@ from .models import (
     TaskAlreadyClaimedError,
     ThreadNotOpenError,
     USER_REVIEW,
+    VALID_ACTIONS,
     ValidationError,
 )
 from .scrubber import DefaultRegexScrubber, Scrubber
@@ -36,13 +39,29 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _format_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _require_finite(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValidationError(f"{field_name} must be a finite number, not a boolean.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(f"{field_name} must be a finite number.") from exc
+    if not math.isfinite(num):
+        raise ValidationError(f"{field_name} must be a finite number.")
+    return num
+
+
 def _message_entry_hash(prev_hash: str, row: dict[str, Any]) -> str:
     payload = {
         "kind": "message",
         "prev_hash": prev_hash,
-        "chain_seq": row["chain_seq"],
+        "chain_seq": int(row["chain_seq"]),
         "thread_id": row["thread_id"],
-        "turn_number": row["turn_number"],
+        "turn_number": int(row["turn_number"]),
         "author": row["author"],
         "body": row["body"],
         "next_actor": row["next_actor"],
@@ -58,11 +77,29 @@ def _message_entry_hash(prev_hash: str, row: dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(payload))
 
 
+def _verdict_entry_hash(prev_hash: str, row: dict[str, Any]) -> str:
+    reasons = row["reasons"] if "reasons" in row else json.loads(row["reasons_json"])
+    payload = {
+        "kind": "verdict",
+        "prev_hash": prev_hash,
+        "chain_seq": int(row["chain_seq"]),
+        "thread_id": row["thread_id"],
+        "judge_id": row["judge_id"],
+        "artifact_id": row["artifact_id"],
+        "artifact_version": row["artifact_version"],
+        "artifact_sha256": row["artifact_sha256"],
+        "passed": bool(row["passed"]),
+        "score": round(float(row["score"]), 4),
+        "reasons": list(reasons),
+    }
+    return _sha256_text(_canonical_json(payload))
+
+
 def _approval_entry_hash(prev_hash: str, row: dict[str, Any]) -> str:
     payload = {
         "kind": "approval",
         "prev_hash": prev_hash,
-        "chain_seq": row["chain_seq"],
+        "chain_seq": int(row["chain_seq"]),
         "thread_id": row["thread_id"],
         "decision": row["decision"],
         "reviewer": row["reviewer"],
@@ -76,7 +113,7 @@ def _approval_entry_hash(prev_hash: str, row: dict[str, Any]) -> str:
 
 
 class Blackboard:
-    """Local-first SQLite blackboard with loop breakers, leases, and proofs."""
+    """Local-first SQLite blackboard with loop breakers, leases, and hash chains."""
 
     def __init__(
         self,
@@ -197,6 +234,7 @@ class Blackboard:
             CREATE TABLE IF NOT EXISTS verdicts (
                 verdict_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 thread_id TEXT NOT NULL REFERENCES threads(thread_id),
+                chain_seq INTEGER NOT NULL,
                 judge_id TEXT NOT NULL,
                 artifact_id TEXT,
                 artifact_version INTEGER,
@@ -204,6 +242,8 @@ class Blackboard:
                 passed INTEGER NOT NULL,
                 score REAL NOT NULL,
                 reasons_json TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL,
                 redaction_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL
             );
@@ -293,11 +333,12 @@ class Blackboard:
         clean_title = self._require_text(title, "title")
         if not isinstance(max_turns, int) or isinstance(max_turns, bool) or max_turns < 1:
             raise ValidationError("max_turns must be an integer >= 1.")
-        if float(budget_usd) < 0:
+        budget_f = _require_finite(budget_usd, "budget_usd")
+        if budget_f < 0.0:
             raise ValidationError("budget_usd must be >= 0.")
 
         scrubbed_title, redactions = self._scrub(clean_title)
-        tid = thread_id or f"thr_{uuid.uuid4().hex[:12]}"
+        tid = self._require_text(thread_id, "thread_id") if thread_id is not None else f"thr_{uuid.uuid4().hex[:12]}"
         now = self.clock()
 
         with self._lock:
@@ -314,7 +355,7 @@ class Blackboard:
                         tid,
                         scrubbed_title,
                         max_turns,
-                        float(budget_usd),
+                        budget_f,
                         1 if requires_judge_pass else 0,
                         GENESIS_HASH,
                         now,
@@ -346,6 +387,7 @@ class Blackboard:
         return d
 
     def _get_artifact_row(self, artifact_id: str, version: int | None = None) -> sqlite3.Row:
+        aid = self._require_text(artifact_id, "artifact_id")
         if version is None:
             row = self._conn.execute(
                 """
@@ -354,16 +396,18 @@ class Blackboard:
                 ORDER BY version DESC
                 LIMIT 1
                 """,
-                (artifact_id,),
+                (aid,),
             ).fetchone()
         else:
+            if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+                raise ValidationError("artifact version must be an integer >= 1.")
             row = self._conn.execute(
                 "SELECT * FROM artifacts WHERE artifact_id = ? AND version = ?",
-                (artifact_id, int(version)),
+                (aid, version),
             ).fetchone()
         if row is None:
             ver_text = f" v{version}" if version is not None else ""
-            raise NotFoundError(f"Artifact not found: {artifact_id}{ver_text}")
+            raise NotFoundError(f"Artifact not found: {aid}{ver_text}")
         return row
 
     def update_artifact(
@@ -376,6 +420,7 @@ class Blackboard:
     ) -> dict[str, Any]:
         aid = self._require_text(artifact_id, "artifact_id")
         clean_author = self._require_text(author, "author")
+        clean_tid = self._require_text(thread_id, "thread_id") if thread_id is not None else None
         if not isinstance(content, str):
             raise ValidationError("content must be a string.")
         scrubbed_content, redactions = self._scrub(content)
@@ -385,8 +430,8 @@ class Blackboard:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                if thread_id is not None:
-                    self._get_thread_row(thread_id)
+                if clean_tid is not None:
+                    self._get_thread_row(clean_tid)
                 latest = self._conn.execute(
                     "SELECT MAX(version) AS max_v FROM artifacts WHERE artifact_id = ?",
                     (aid,),
@@ -402,7 +447,7 @@ class Blackboard:
                     (
                         aid,
                         next_version,
-                        thread_id,
+                        clean_tid,
                         clean_author,
                         scrubbed_content,
                         content_sha256,
@@ -419,7 +464,7 @@ class Blackboard:
         return {
             "artifact_id": aid,
             "version": next_version,
-            "thread_id": thread_id,
+            "thread_id": clean_tid,
             "author": clean_author,
             "content": scrubbed_content,
             "content_sha256": content_sha256,
@@ -429,29 +474,29 @@ class Blackboard:
         }
 
     def read_artifact(self, artifact_id: str, version: int | None = None) -> dict[str, Any]:
-        aid = self._require_text(artifact_id, "artifact_id")
         with self._lock:
-            row = self._get_artifact_row(aid, version)
+            row = self._get_artifact_row(artifact_id, version)
         return dict(row)
 
     def create_task(self, title: str, *, thread_id: str | None = None, task_id: str | None = None) -> dict[str, Any]:
         clean_title = self._require_text(title, "title")
+        clean_tid = self._require_text(thread_id, "thread_id") if thread_id is not None else None
         scrubbed_title, redactions = self._scrub(clean_title)
-        tid = task_id or f"tsk_{uuid.uuid4().hex[:12]}"
+        tid = self._require_text(task_id, "task_id") if task_id is not None else f"tsk_{uuid.uuid4().hex[:12]}"
         now = self.clock()
 
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                if thread_id is not None:
-                    self._get_thread_row(thread_id)
+                if clean_tid is not None:
+                    self._get_thread_row(clean_tid)
                 self._conn.execute(
                     """
                     INSERT INTO tasks (
                         task_id, thread_id, title, status, redaction_count, created_at, updated_at
                     ) VALUES (?, ?, ?, 'open', ?, ?, ?)
                     """,
-                    (tid, thread_id, scrubbed_title, redactions, now, now),
+                    (tid, clean_tid, scrubbed_title, redactions, now, now),
                 )
                 row = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
                 self._conn.execute("COMMIT")
@@ -464,8 +509,8 @@ class Blackboard:
     def claim_task(self, task_id: str, agent: str, *, lease_seconds: int = 300) -> dict[str, Any]:
         tid = self._require_text(task_id, "task_id")
         clean_agent = self._require_text(agent, "agent")
-        if lease_seconds <= 0:
-            raise ValidationError("lease_seconds must be > 0.")
+        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds <= 0:
+            raise ValidationError("lease_seconds must be an integer > 0.")
         now = self.clock()
         lease_until = now + float(lease_seconds)
         new_token = f"lease_{uuid.uuid4().hex[:16]}"
@@ -480,7 +525,7 @@ class Blackboard:
                     raise TaskAlreadyClaimedError(f"Task {tid} is already completed.")
                 if row["status"] == "claimed" and row["lease_until"] is not None and float(row["lease_until"]) > now:
                     raise TaskAlreadyClaimedError(
-                        f"Task {tid} is already claimed by {row['claimed_by']} until {row['lease_until']:.2f}."
+                        f"Task {tid} is already claimed by {row['claimed_by']} until {_format_utc(float(row['lease_until']))}."
                     )
                 self._conn.execute(
                     """
@@ -509,8 +554,8 @@ class Blackboard:
         tid = self._require_text(task_id, "task_id")
         clean_agent = self._require_text(agent, "agent")
         clean_token = self._require_text(lease_token, "lease_token")
-        if lease_seconds <= 0:
-            raise ValidationError("lease_seconds must be > 0.")
+        if isinstance(lease_seconds, bool) or not isinstance(lease_seconds, int) or lease_seconds <= 0:
+            raise ValidationError("lease_seconds must be an integer > 0.")
         now = self.clock()
 
         with self._lock:
@@ -543,12 +588,18 @@ class Blackboard:
         task_id: str,
         agent: str,
         *,
-        lease_token: str | None = None,
+        lease_token: str,
         result_artifact_id: str | None = None,
         result_artifact_version: int | None = None,
     ) -> dict[str, Any]:
         tid = self._require_text(task_id, "task_id")
         clean_agent = self._require_text(agent, "agent")
+        clean_token = self._require_text(lease_token, "lease_token")
+        clean_art_id = (
+            self._require_text(result_artifact_id, "result_artifact_id")
+            if result_artifact_id is not None
+            else None
+        )
         now = self.clock()
 
         with self._lock:
@@ -563,14 +614,14 @@ class Blackboard:
                     raise LeaseError(
                         f"Only the active claimer ({row['claimed_by']}) may complete task {tid}, not {clean_agent}."
                     )
-                if lease_token is not None and row["lease_token"] != lease_token:
+                if row["lease_token"] != clean_token:
                     raise LeaseError(f"Stale or invalid lease_token for task {tid}.")
                 if row["lease_until"] is None or float(row["lease_until"]) <= now:
                     raise LeaseError(f"Lease for task {tid} has expired; reclaim before completing.")
 
                 resolved_ver = result_artifact_version
-                if result_artifact_id is not None:
-                    art = self._get_artifact_row(result_artifact_id, result_artifact_version)
+                if clean_art_id is not None:
+                    art = self._get_artifact_row(clean_art_id, result_artifact_version)
                     resolved_ver = int(art["version"])
 
                 self._conn.execute(
@@ -579,7 +630,7 @@ class Blackboard:
                     SET status = 'completed', result_artifact_id = ?, result_artifact_version = ?, updated_at = ?
                     WHERE task_id = ?
                     """,
-                    (result_artifact_id, resolved_ver, now, tid),
+                    (clean_art_id, resolved_ver, now, tid),
                 )
                 updated = self._conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
                 self._conn.execute("COMMIT")
@@ -602,10 +653,13 @@ class Blackboard:
     ) -> dict[str, Any]:
         tid = self._require_text(thread_id, "thread_id")
         clean_judge = self._require_text(judge_id, "judge_id")
-        score_f = float(score)
+        if not isinstance(passed, bool):
+            raise ValidationError("passed must be a boolean.")
+        score_f = _require_finite(score, "score")
         if score_f < 0.0 or score_f > 10.0:
             raise ValidationError("score must be between 0.0 and 10.0.")
 
+        clean_art_id = self._require_text(artifact_id, "artifact_id") if artifact_id is not None else None
         raw_reasons = [reasons] if isinstance(reasons, str) else list(reasons)
         scrubbed_reasons: list[str] = []
         redactions = 0
@@ -624,36 +678,58 @@ class Blackboard:
 
                 resolved_ver = None
                 artifact_sha256 = None
-                if artifact_id is not None:
-                    art = self._get_artifact_row(artifact_id, artifact_version)
+                if clean_art_id is not None:
+                    art = self._get_artifact_row(clean_art_id, artifact_version)
                     if art["author"].strip().lower() == clean_judge.lower():
                         raise JudgeGateError(
-                            f"Author '{art['author']}' cannot grade their own artifact '{artifact_id}' v{art['version']}."
+                            f"Author '{art['author']}' cannot grade their own artifact '{clean_art_id}' v{art['version']}."
                         )
                     resolved_ver = int(art["version"])
                     artifact_sha256 = art["content_sha256"]
 
+                prev_hash = thread["head_hash"]
+                chain_seq = int(thread["chain_seq"]) + 1
+                verdict_data = {
+                    "thread_id": tid,
+                    "chain_seq": chain_seq,
+                    "judge_id": clean_judge,
+                    "artifact_id": clean_art_id,
+                    "artifact_version": resolved_ver,
+                    "artifact_sha256": artifact_sha256,
+                    "passed": passed,
+                    "score": score_f,
+                    "reasons": scrubbed_reasons,
+                }
+                entry_hash = _verdict_entry_hash(prev_hash, verdict_data)
+
                 cur = self._conn.execute(
                     """
                     INSERT INTO verdicts (
-                        thread_id, judge_id, artifact_id, artifact_version, artifact_sha256,
-                        passed, score, reasons_json, redaction_count, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        thread_id, chain_seq, judge_id, artifact_id, artifact_version, artifact_sha256,
+                        passed, score, reasons_json, prev_hash, entry_hash, redaction_count, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         tid,
+                        chain_seq,
                         clean_judge,
-                        artifact_id,
+                        clean_art_id,
                         resolved_ver,
                         artifact_sha256,
                         1 if passed else 0,
                         score_f,
                         json.dumps(scrubbed_reasons, ensure_ascii=True),
+                        prev_hash,
+                        entry_hash,
                         redactions,
                         now,
                     ),
                 )
                 verdict_id = int(cur.lastrowid)
+                self._conn.execute(
+                    "UPDATE threads SET chain_seq = ?, head_hash = ?, updated_at = ? WHERE thread_id = ?",
+                    (chain_seq, entry_hash, now, tid),
+                )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -661,14 +737,9 @@ class Blackboard:
 
         return {
             "verdict_id": verdict_id,
-            "thread_id": tid,
-            "judge_id": clean_judge,
-            "artifact_id": artifact_id,
-            "artifact_version": resolved_ver,
-            "artifact_sha256": artifact_sha256,
-            "passed": bool(passed),
-            "score": score_f,
-            "reasons": scrubbed_reasons,
+            **verdict_data,
+            "prev_hash": prev_hash,
+            "entry_hash": entry_hash,
             "redaction_count": redactions,
             "created_at": now,
         }
@@ -692,7 +763,11 @@ class Blackboard:
         clean_body = self._require_text(body, "body")
         clean_next = self._require_text(next_actor, "next_actor")
         clean_action = self._require_text(action_type, "action_type").lower()
-        cost_f = float(cost_usd)
+        if clean_action not in VALID_ACTIONS:
+            allowed = ", ".join(sorted(VALID_ACTIONS))
+            raise ValidationError(f"Unknown action_type '{clean_action}'. Allowed: {allowed}.")
+
+        cost_f = _require_finite(cost_usd, "cost_usd")
         if cost_f < 0.0:
             raise ValidationError("cost_usd must be >= 0.")
 
@@ -701,6 +776,7 @@ class Blackboard:
                 f"Action '{clean_action}' must route to {USER_REVIEW}, not '{clean_next}'."
             )
 
+        clean_art_id = self._require_text(artifact_id, "artifact_id") if artifact_id is not None else None
         scrubbed_body, redactions = self._scrub(clean_body)
         now = self.clock()
 
@@ -716,8 +792,8 @@ class Blackboard:
                 art_row = None
                 resolved_ver = None
                 artifact_sha256 = None
-                if artifact_id is not None:
-                    art_row = self._get_artifact_row(artifact_id, artifact_version)
+                if clean_art_id is not None:
+                    art_row = self._get_artifact_row(clean_art_id, artifact_version)
                     resolved_ver = int(art_row["version"])
                     artifact_sha256 = art_row["content_sha256"]
 
@@ -725,7 +801,7 @@ class Blackboard:
                 if (
                     bool(thread["requires_judge_pass"])
                     and clean_next == USER_REVIEW
-                    and clean_action in JUDGE_GATED_ACTIONS
+                    and (clean_action in JUDGE_GATED_ACTIONS or art_row is not None)
                 ):
                     if art_row is None:
                         raise JudgeGateError(
@@ -745,15 +821,21 @@ class Blackboard:
                 max_turns = int(thread["max_turns"])
                 budget_usd = float(thread["budget_usd"])
 
+                turns_hit = new_turns >= max_turns
+                budget_hit = new_spent > round(budget_usd, 8)
+
                 new_status = "open"
                 approval_reason = None
                 if clean_next == USER_REVIEW:
                     new_status = "needs_approval"
                     approval_reason = USER_REVIEW
-                elif new_turns >= max_turns:
+                elif turns_hit and budget_hit:
+                    new_status = "needs_approval"
+                    approval_reason = "max_turns_and_budget_exceeded"
+                elif turns_hit:
                     new_status = "needs_approval"
                     approval_reason = "max_turns_reached"
-                elif budget_usd > 0.0 and new_spent > round(budget_usd, 8):
+                elif budget_hit:
                     new_status = "needs_approval"
                     approval_reason = "budget_exceeded"
 
@@ -767,7 +849,7 @@ class Blackboard:
                     "body": scrubbed_body,
                     "next_actor": clean_next,
                     "action_type": clean_action,
-                    "artifact_id": artifact_id,
+                    "artifact_id": clean_art_id,
                     "artifact_version": resolved_ver,
                     "artifact_sha256": artifact_sha256,
                     "judge_verdict_id": used_verdict_id,
@@ -793,7 +875,7 @@ class Blackboard:
                         scrubbed_body,
                         clean_next,
                         clean_action,
-                        artifact_id,
+                        clean_art_id,
                         resolved_ver,
                         artifact_sha256,
                         lease_token,
@@ -833,7 +915,7 @@ class Blackboard:
                         "author": clean_author,
                         "next_actor": clean_next,
                         "action_type": clean_action,
-                        "artifact_id": artifact_id,
+                        "artifact_id": clean_art_id,
                         "artifact_version": resolved_ver,
                         "artifact_sha256": artifact_sha256,
                         "judge_verdict_id": used_verdict_id,
@@ -894,6 +976,10 @@ class Blackboard:
                     f"No independent judge verdict recorded for artifact '{artifact_id}' hash {artifact_sha256[:12]}."
                 )
 
+        if row["artifact_id"] != artifact_id:
+            raise JudgeGateError(
+                f"Verdict {row['verdict_id']} applies to '{row['artifact_id']}', not '{artifact_id}'."
+            )
         if row["artifact_sha256"] != artifact_sha256:
             raise JudgeGateError(
                 f"Verdict {row['verdict_id']} does not match artifact '{artifact_id}' hash {artifact_sha256[:12]}."
@@ -903,6 +989,22 @@ class Blackboard:
         if not bool(row["passed"]):
             raise JudgeGateError(
                 f"Judge verdict {row['verdict_id']} failed ({row['score']}/10); revise artifact before {USER_REVIEW}."
+            )
+
+        newer_fail = self._conn.execute(
+            """
+            SELECT verdict_id, score FROM verdicts
+            WHERE thread_id = ? AND artifact_id = ? AND artifact_sha256 = ?
+              AND verdict_id > ? AND passed = 0
+            ORDER BY verdict_id DESC
+            LIMIT 1
+            """,
+            (thread_id, artifact_id, artifact_sha256, int(row["verdict_id"])),
+        ).fetchone()
+        if newer_fail is not None:
+            raise JudgeGateError(
+                f"Verdict {row['verdict_id']} was superseded by newer failing verdict "
+                f"{newer_fail['verdict_id']} ({newer_fail['score']}/10)."
             )
         return row
 
@@ -916,11 +1018,14 @@ class Blackboard:
         extra_budget_usd: float = 0.0,
         next_actor: str | None = None,
     ) -> dict[str, Any]:
-        """Human out-of-band approval. Intentionally NOT exposed on MCP."""
+        """Human approval action. Not exposed over MCP."""
         tid = self._require_text(thread_id, "thread_id")
         clean_reviewer = self._require_text(reviewer, "reviewer")
-        if extra_turns < 0 or float(extra_budget_usd) < 0.0:
-            raise ValidationError("extra_turns and extra_budget_usd must be >= 0.")
+        if isinstance(extra_turns, bool) or not isinstance(extra_turns, int) or extra_turns < 0:
+            raise ValidationError("extra_turns must be an integer >= 0.")
+        extra_budget_f = _require_finite(extra_budget_usd, "extra_budget_usd")
+        if extra_budget_f < 0.0:
+            raise ValidationError("extra_budget_usd must be >= 0.")
         scrubbed_note, redactions = self._scrub(note.strip())
         clean_next = next_actor.strip() if next_actor and next_actor.strip() else None
         now = self.clock()
@@ -932,8 +1037,17 @@ class Blackboard:
                 if thread["status"] != "needs_approval":
                     raise ApprovalError(f"Thread {tid} is not awaiting approval (status={thread['status']}).")
 
-                new_max_turns = int(thread["max_turns"]) + int(extra_turns)
-                new_budget = round(float(thread["budget_usd"]) + float(extra_budget_usd), 8)
+                reason = thread["approval_reason"] or ""
+                new_max_turns = int(thread["max_turns"]) + extra_turns
+                new_budget = round(float(thread["budget_usd"]) + extra_budget_f, 8)
+
+                if "max_turns" in reason and new_max_turns <= int(thread["turns"]):
+                    raise ValidationError("extra_turns must be >= 1 when reopening a turn-limit pause.")
+                if "budget" in reason and new_budget < round(float(thread["spent_usd"]), 8):
+                    raise ValidationError(
+                        "extra_budget_usd must raise budget_usd to at least spent_usd when reopening a budget pause."
+                    )
+
                 prev_hash = thread["head_hash"]
                 chain_seq = int(thread["chain_seq"]) + 1
                 status_after = "open"
@@ -944,8 +1058,8 @@ class Blackboard:
                     "decision": "approved",
                     "reviewer": clean_reviewer,
                     "note": scrubbed_note,
-                    "extra_turns": int(extra_turns),
-                    "extra_budget_usd": float(extra_budget_usd),
+                    "extra_turns": extra_turns,
+                    "extra_budget_usd": extra_budget_f,
                     "next_actor": clean_next,
                     "status_after": status_after,
                 }
@@ -964,8 +1078,8 @@ class Blackboard:
                         chain_seq,
                         clean_reviewer,
                         scrubbed_note,
-                        int(extra_turns),
-                        float(extra_budget_usd),
+                        extra_turns,
+                        extra_budget_f,
                         clean_next,
                         status_after,
                         prev_hash,
@@ -1021,7 +1135,7 @@ class Blackboard:
         }
 
     def reject_thread(self, thread_id: str, reviewer: str, *, note: str = "") -> dict[str, Any]:
-        """Human out-of-band rejection. Intentionally NOT exposed on MCP."""
+        """Human rejection action. Not exposed over MCP."""
         tid = self._require_text(thread_id, "thread_id")
         clean_reviewer = self._require_text(reviewer, "reviewer")
         scrubbed_note, redactions = self._scrub(note.strip())
@@ -1095,84 +1209,110 @@ class Blackboard:
             "created_at": now,
         }
 
-    def verify_thread_chain(self, thread_id: str) -> dict[str, Any]:
-        """Recompute SHA-256 chain links and verify artifact hashes for a thread."""
-        with self._lock:
-            thread = self._get_thread_row(thread_id)
-            msgs = [
-                dict(r)
-                for r in self._conn.execute(
-                    "SELECT * FROM messages WHERE thread_id = ? ORDER BY chain_seq ASC",
-                    (thread_id,),
-                ).fetchall()
-            ]
-            approvals = [
-                dict(r)
-                for r in self._conn.execute(
-                    "SELECT * FROM approvals WHERE thread_id = ? ORDER BY chain_seq ASC",
-                    (thread_id,),
-                ).fetchall()
-            ]
+    def _verify_chain_unlocked(self, thread_id: str) -> dict[str, Any]:
+        thread = self._get_thread_row(thread_id)
+        msgs = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM messages WHERE thread_id = ? ORDER BY chain_seq ASC",
+                (thread_id,),
+            ).fetchall()
+        ]
+        verdicts = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM verdicts WHERE thread_id = ? ORDER BY chain_seq ASC",
+                (thread_id,),
+            ).fetchall()
+        ]
+        approvals = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT * FROM approvals WHERE thread_id = ? ORDER BY chain_seq ASC",
+                (thread_id,),
+            ).fetchall()
+        ]
 
-            combined: list[tuple[int, str, dict[str, Any]]] = []
-            for m in msgs:
-                combined.append((int(m["chain_seq"]), "message", m))
-            for a in approvals:
-                combined.append((int(a["chain_seq"]), "approval", a))
-            combined.sort(key=lambda item: item[0])
+        combined: list[tuple[int, str, dict[str, Any]]] = []
+        for m in msgs:
+            combined.append((int(m["chain_seq"]), "message", m))
+        for v in verdicts:
+            combined.append((int(v["chain_seq"]), "verdict", v))
+        for a in approvals:
+            combined.append((int(a["chain_seq"]), "approval", a))
+        combined.sort(key=lambda item: item[0])
 
-            expected_prev = GENESIS_HASH
-            expected_seq = 1
-            for seq, kind, row in combined:
-                if seq != expected_seq:
-                    return {
-                        "valid": False,
-                        "checked_entries": expected_seq - 1,
-                        "error": f"Sequence gap: expected {expected_seq}, got {seq}.",
-                    }
-                if row["prev_hash"] != expected_prev:
-                    return {
-                        "valid": False,
-                        "checked_entries": expected_seq - 1,
-                        "error": f"Broken prev_hash at seq {seq}.",
-                    }
-                if kind == "message":
-                    recomputed = _message_entry_hash(expected_prev, row)
-                    if row["artifact_id"] is not None:
-                        art = self._conn.execute(
-                            "SELECT content, content_sha256 FROM artifacts WHERE artifact_id = ? AND version = ?",
-                            (row["artifact_id"], row["artifact_version"]),
-                        ).fetchone()
-                        if art is None:
-                            return {
-                                "valid": False,
-                                "checked_entries": expected_seq - 1,
-                                "error": f"Missing artifact {row['artifact_id']} v{row['artifact_version']} at seq {seq}.",
-                            }
-                        if art["content_sha256"] != row["artifact_sha256"] or _sha256_text(art["content"]) != row["artifact_sha256"]:
-                            return {
-                                "valid": False,
-                                "checked_entries": expected_seq - 1,
-                                "error": f"Artifact hash mismatch at seq {seq} for {row['artifact_id']} v{row['artifact_version']}.",
-                            }
-                else:
-                    recomputed = _approval_entry_hash(expected_prev, row)
-
-                if row["entry_hash"] != recomputed:
-                    return {
-                        "valid": False,
-                        "checked_entries": expected_seq - 1,
-                        "error": f"Tampered {kind} entry_hash at seq {seq}.",
-                    }
-                expected_prev = recomputed
-                expected_seq += 1
-
-            if thread["head_hash"] != expected_prev or int(thread["chain_seq"]) != len(combined):
+        expected_prev = GENESIS_HASH
+        expected_seq = 1
+        for seq, kind, row in combined:
+            if seq != expected_seq:
                 return {
                     "valid": False,
-                    "checked_entries": len(combined),
-                    "error": "Thread head_hash or chain_seq does not match ledger.",
+                    "checked_entries": expected_seq - 1,
+                    "error": f"Sequence gap: expected {expected_seq}, got {seq}.",
                 }
+            if row["prev_hash"] != expected_prev:
+                return {
+                    "valid": False,
+                    "checked_entries": expected_seq - 1,
+                    "error": f"Broken prev_hash at seq {seq}.",
+                }
+            if kind == "message":
+                recomputed = _message_entry_hash(expected_prev, row)
+                if row["artifact_id"] is not None:
+                    art = self._conn.execute(
+                        "SELECT content, content_sha256 FROM artifacts WHERE artifact_id = ? AND version = ?",
+                        (row["artifact_id"], row["artifact_version"]),
+                    ).fetchone()
+                    if art is None:
+                        return {
+                            "valid": False,
+                            "checked_entries": expected_seq - 1,
+                            "error": f"Missing artifact {row['artifact_id']} v{row['artifact_version']} at seq {seq}.",
+                        }
+                    if art["content_sha256"] != row["artifact_sha256"] or _sha256_text(art["content"]) != row["artifact_sha256"]:
+                        return {
+                            "valid": False,
+                            "checked_entries": expected_seq - 1,
+                            "error": f"Artifact hash mismatch at seq {seq} for {row['artifact_id']} v{row['artifact_version']}.",
+                        }
+            elif kind == "verdict":
+                recomputed = _verdict_entry_hash(expected_prev, row)
+                if row["artifact_id"] is not None:
+                    art = self._conn.execute(
+                        "SELECT content, content_sha256 FROM artifacts WHERE artifact_id = ? AND version = ?",
+                        (row["artifact_id"], row["artifact_version"]),
+                    ).fetchone()
+                    if art is None:
+                        return {
+                            "valid": False,
+                            "checked_entries": expected_seq - 1,
+                            "error": f"Missing artifact {row['artifact_id']} v{row['artifact_version']} for verdict at seq {seq}.",
+                        }
+                    if art["content_sha256"] != row["artifact_sha256"] or _sha256_text(art["content"]) != row["artifact_sha256"]:
+                        return {
+                            "valid": False,
+                            "checked_entries": expected_seq - 1,
+                            "error": f"Artifact hash mismatch for verdict at seq {seq}.",
+                        }
+            else:
+                recomputed = _approval_entry_hash(expected_prev, row)
+
+            if row["entry_hash"] != recomputed:
+                return {
+                    "valid": False,
+                    "checked_entries": expected_seq - 1,
+                    "error": f"Tampered {kind} entry_hash at seq {seq}.",
+                }
+            expected_prev = recomputed
+            expected_seq += 1
+
+        if thread["head_hash"] != expected_prev or int(thread["chain_seq"]) != len(combined):
+            return {
+                "valid": False,
+                "checked_entries": len(combined),
+                "error": "Thread head_hash or chain_seq does not match ledger.",
+            }
 
         return {
             "valid": True,
@@ -1180,33 +1320,49 @@ class Blackboard:
             "head_hash": expected_prev,
         }
 
-    def read_thread(self, thread_id: str) -> dict[str, Any]:
+    def verify_thread_chain(self, thread_id: str) -> dict[str, Any]:
+        """Recompute SHA-256 chain links across messages, verdicts, and approvals."""
+        tid = self._require_text(thread_id, "thread_id")
         with self._lock:
-            thread = self._get_thread_dict(thread_id)
-            messages = [
-                dict(r)
+            self._conn.execute("BEGIN")
+            try:
+                result = self._verify_chain_unlocked(tid)
+            finally:
+                self._conn.execute("COMMIT")
+        return result
+
+    def read_thread(self, thread_id: str) -> dict[str, Any]:
+        tid = self._require_text(thread_id, "thread_id")
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                thread = self._get_thread_dict(tid)
+                messages = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM messages WHERE thread_id = ? ORDER BY turn_number ASC",
+                        (tid,),
+                    ).fetchall()
+                ]
+                verdicts = []
                 for r in self._conn.execute(
-                    "SELECT * FROM messages WHERE thread_id = ? ORDER BY turn_number ASC",
-                    (thread_id,),
-                ).fetchall()
-            ]
-            verdicts = []
-            for r in self._conn.execute(
-                "SELECT * FROM verdicts WHERE thread_id = ? ORDER BY verdict_id ASC",
-                (thread_id,),
-            ).fetchall():
-                item = dict(r)
-                item["passed"] = bool(item["passed"])
-                item["reasons"] = json.loads(item.pop("reasons_json"))
-                verdicts.append(item)
-            approvals = [
-                dict(r)
-                for r in self._conn.execute(
-                    "SELECT * FROM approvals WHERE thread_id = ? ORDER BY approval_id ASC",
-                    (thread_id,),
-                ).fetchall()
-            ]
-            chain = self.verify_thread_chain(thread_id)
+                    "SELECT * FROM verdicts WHERE thread_id = ? ORDER BY verdict_id ASC",
+                    (tid,),
+                ).fetchall():
+                    item = dict(r)
+                    item["passed"] = bool(item["passed"])
+                    item["reasons"] = json.loads(item.pop("reasons_json"))
+                    verdicts.append(item)
+                approvals = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM approvals WHERE thread_id = ? ORDER BY approval_id ASC",
+                        (tid,),
+                    ).fetchall()
+                ]
+                chain = self._verify_chain_unlocked(tid)
+            finally:
+                self._conn.execute("COMMIT")
 
         return {
             "thread": thread,
@@ -1298,17 +1454,31 @@ class Blackboard:
             "expiring_leases": [dict(r) for r in expiring_rows],
         }
 
-    def drain_outbox(self, *, target: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    def drain_outbox(
+        self,
+        *,
+        target: str | None = None,
+        targets: list[str] | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
         with self._lock:
-            if target is None:
-                rows = self._conn.execute(
-                    "SELECT * FROM outbox WHERE status = 'pending' ORDER BY event_id ASC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
-            else:
+            if target is not None:
                 rows = self._conn.execute(
                     "SELECT * FROM outbox WHERE status = 'pending' AND target = ? ORDER BY event_id ASC LIMIT ?",
                     (target, int(limit)),
+                ).fetchall()
+            elif targets is not None:
+                if not targets:
+                    return []
+                placeholders = ",".join("?" for _ in targets)
+                rows = self._conn.execute(
+                    f"SELECT * FROM outbox WHERE status = 'pending' AND target IN ({placeholders}) ORDER BY event_id ASC LIMIT ?",
+                    (*targets, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM outbox WHERE status = 'pending' ORDER BY event_id ASC LIMIT ?",
+                    (int(limit),),
                 ).fetchall()
 
         events = []
@@ -1318,19 +1488,38 @@ class Blackboard:
             events.append(item)
         return events
 
-    def ack_outbox(self, event_id: int) -> None:
+    def count_pending_outbox(self, *, exclude_targets: list[str] | None = None) -> int:
+        with self._lock:
+            if exclude_targets:
+                placeholders = ",".join("?" for _ in exclude_targets)
+                row = self._conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM outbox WHERE status = 'pending' AND target NOT IN ({placeholders})",
+                    tuple(exclude_targets),
+                ).fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) AS cnt FROM outbox WHERE status = 'pending'").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def ack_outbox(self, event_id: int, *, attempts: int = 1) -> None:
         now = self.clock()
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE outbox
-                SET status = 'delivered', attempts = attempts + 1, last_error = NULL, updated_at = ?
+                SET status = 'delivered', attempts = attempts + ?, last_error = NULL, updated_at = ?
                 WHERE event_id = ?
                 """,
-                (now, int(event_id)),
+                (max(1, int(attempts)), now, int(event_id)),
             )
 
-    def fail_outbox(self, event_id: int, error: str, *, dead_letter: bool = False) -> None:
+    def fail_outbox(
+        self,
+        event_id: int,
+        error: str,
+        *,
+        dead_letter: bool = False,
+        attempts: int = 1,
+    ) -> None:
         now = self.clock()
         scrubbed_error, _ = self._scrub(str(error))
         new_status = "dead_letter" if dead_letter else "pending"
@@ -1338,10 +1527,10 @@ class Blackboard:
             self._conn.execute(
                 """
                 UPDATE outbox
-                SET status = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
+                SET status = ?, attempts = attempts + ?, last_error = ?, updated_at = ?
                 WHERE event_id = ?
                 """,
-                (new_status, scrubbed_error, now, int(event_id)),
+                (new_status, max(1, int(attempts)), scrubbed_error, now, int(event_id)),
             )
 
     def get_outbox_events(self, *, thread_id: str | None = None) -> list[dict[str, Any]]:

@@ -180,20 +180,19 @@ class BlackboardCoreTests(unittest.TestCase):
         self.assertEqual(done["status"], "completed")
 
     def test_scrubber_redacts_email_phone_and_tokens_on_write(self) -> None:
-        thread = self.board.create_thread("Contact ops-test@example.invalid")
-        raw = (
-            "Reach ops-test@example.invalid or +1-555-019-9999 "
-            "with sk-proj-FAKE0000000000000000000000000000"
-        )
+        fake_email = "ops-test" + "@" + "example.invalid"
+        fake_key = "sk-proj-" + "FAKE" + "0" * 28
+        thread = self.board.create_thread(f"Contact {fake_email}")
+        raw = f"Reach {fake_email} or +1-555-019-9999 with {fake_key}"
         msg = self.board.post_message(thread["thread_id"], "pika", raw, next_actor="ag")
         self.assertEqual(msg["redaction_count"], 3)
-        self.assertNotIn("ops-test@example.invalid", msg["body"])
+        self.assertNotIn(fake_email, msg["body"])
         self.assertNotIn("+1-555-019-9999", msg["body"])
-        self.assertNotIn("sk-proj-FAKE0000000000000000000000000000", msg["body"])
+        self.assertNotIn(fake_key, msg["body"])
         self.assertIn("[REDACTED_EMAIL]", msg["body"])
         self.assertIn("[REDACTED_PHONE]", msg["body"])
         self.assertIn("[REDACTED_TOKEN]", msg["body"])
-        self.assertNotIn("ops-test@example.invalid", thread["title"])
+        self.assertNotIn(fake_email, thread["title"])
 
     def test_independent_judge_gate_blocks_self_grade_fail_and_stale_hash(self) -> None:
         thread = self.board.create_thread("Judged handoff", requires_judge_pass=True)
@@ -324,6 +323,95 @@ class BlackboardCoreTests(unittest.TestCase):
         self.assertEqual(hb["waiting_wake_events"], 1)
         self.assertEqual(len(hb["expiring_leases"]), 1)
         self.assertEqual(hb["expiring_leases"][0]["task_id"], task["task_id"])
+
+    def test_action_type_allowlist_and_budget_zero_and_simultaneous_breach(self) -> None:
+        t0 = self.board.create_thread("Zero budget", max_turns=5, budget_usd=0.0)
+        with self.assertRaises(ValidationError):
+            self.board.post_message(t0["thread_id"], "ag", "Bad action", next_actor="pika", action_type="deploy")
+        m_zero = self.board.post_message(t0["thread_id"], "ag", "Spend penny", next_actor="pika", cost_usd=0.01)
+        self.assertEqual(m_zero["status_after"], "needs_approval")
+        self.assertEqual(m_zero["approval_reason"], "budget_exceeded")
+
+        # Approve without raising budget must fail.
+        with self.assertRaises(ValidationError):
+            self.board.approve_thread(t0["thread_id"], "owner", extra_turns=2, extra_budget_usd=0.0)
+
+        t_both = self.board.create_thread("Both breach", max_turns=1, budget_usd=0.05)
+        m_both = self.board.post_message(t_both["thread_id"], "ag", "Over both", next_actor="pika", cost_usd=0.10)
+        self.assertEqual(m_both["approval_reason"], "max_turns_and_budget_exceeded")
+        with self.assertRaises(ValidationError):
+            self.board.approve_thread(t_both["thread_id"], "owner", extra_turns=0, extra_budget_usd=0.10)
+        with self.assertRaises(ValidationError):
+            self.board.approve_thread(t_both["thread_id"], "owner", extra_turns=2, extra_budget_usd=0.0)
+        self.board.approve_thread(t_both["thread_id"], "owner", extra_turns=2, extra_budget_usd=0.10, next_actor="ag")
+
+    def test_verdict_cross_artifact_superseded_and_tamper_detection(self) -> None:
+        t = self.board.create_thread("Verdict binding", requires_judge_pass=True)
+        tid = t["thread_id"]
+        art_a = self.board.update_artifact("art_a", "ag", "Identical approved content here.", thread_id=tid)
+        art_b = self.board.update_artifact("art_b", "ag", "Identical approved content here.", thread_id=tid)
+
+        v_pass_a = self.board.record_verdict(tid, "judge", True, 9.0, "OK", artifact_id=art_a["artifact_id"], artifact_version=1)
+        # Cannot reuse verdict from art_a on art_b even with identical content hash.
+        with self.assertRaises(JudgeGateError):
+            self.board.post_message(
+                tid,
+                "ag",
+                "Reuse art_a verdict on art_b",
+                next_actor=USER_REVIEW,
+                action_type="deliverable",
+                artifact_id=art_b["artifact_id"],
+                artifact_version=1,
+                judge_verdict_id=v_pass_a["verdict_id"],
+            )
+
+        # Cannot reuse default action_type='handoff' with attached artifact to skip judge.
+        with self.assertRaises(JudgeGateError):
+            self.board.post_message(
+                tid,
+                "ag",
+                "Skip via handoff default",
+                next_actor=USER_REVIEW,
+                artifact_id=art_b["artifact_id"],
+                artifact_version=1,
+            )
+
+        # Newer failing verdict supersedes older passing verdict on art_a.
+        self.board.record_verdict(tid, "judge", False, 3.0, "Found issue", artifact_id=art_a["artifact_id"], artifact_version=1)
+        with self.assertRaises(JudgeGateError):
+            self.board.post_message(
+                tid,
+                "ag",
+                "Use superseded passing verdict",
+                next_actor=USER_REVIEW,
+                action_type="deliverable",
+                artifact_id=art_a["artifact_id"],
+                artifact_version=1,
+                judge_verdict_id=v_pass_a["verdict_id"],
+            )
+
+        # Direct SQLite tampering of verdicts row must fail verify_thread_chain.
+        self.assertTrue(self.board.verify_thread_chain(tid)["valid"])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE verdicts SET score = 9.9, passed = 1 WHERE thread_id = ? AND passed = 0", (tid,))
+        conn.commit()
+        conn.close()
+        res = self.board.verify_thread_chain(tid)
+        self.assertFalse(res["valid"])
+        self.assertIn("verdict", res["error"])
+
+    def test_complete_task_requires_lease_token_even_for_same_handle(self) -> None:
+        task = self.board.create_task("Fence check")
+        tid = task["task_id"]
+        c1 = self.board.claim_task(tid, "ag", lease_seconds=10)
+        self.clock.advance(11)
+        c2 = self.board.claim_task(tid, "ag", lease_seconds=60)
+        with self.assertRaises(LeaseError):
+            self.board.complete_task(tid, "ag", lease_token=c1["lease_token"])
+        with self.assertRaises(ValidationError):
+            self.board.complete_task(tid, "ag", lease_token="")
+        done = self.board.complete_task(tid, "ag", lease_token=c2["lease_token"])
+        self.assertEqual(done["status"], "completed")
 
 
 if __name__ == "__main__":

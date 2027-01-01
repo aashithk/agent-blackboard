@@ -1,12 +1,16 @@
 """Wake-up router draining outbox events to pluggable delivery adapters.
 
 Official path in v1: WebhookWakeAdapter (HTTP POST with Idempotency-Key).
+Single-router delivery marks each delivered event so re-drains send no
+duplicates; if you run multiple concurrent routers, receivers should
+deduplicate using the Idempotency-Key header.
 SlackMentionWakeAdapter and WhatsAppWakeAdapter are stubs behind the same
-interface and are clearly labelled experimental/unofficial.
+interface and are labeled experimental/unofficial.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -159,7 +163,7 @@ class WakeRouter:
         backoff_base: float = 0.05,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        if max_retries < 1:
+        if isinstance(max_retries, bool) or max_retries < 1:
             raise ValueError("max_retries must be >= 1.")
         self.board = board
         self.routes = dict(routes or {})
@@ -189,24 +193,23 @@ class WakeRouter:
             fh.write(json.dumps(record, sort_keys=True, ensure_ascii=True) + "\n")
 
     def drain_once(self, *, limit: int = 50) -> dict[str, Any]:
-        events = self.board.drain_outbox(limit=limit)
+        # Only pull events that actually have a route when default_adapter is None,
+        # so unrouted heartbeat events cannot starve routed webhook deliveries.
+        if self.default_adapter is None:
+            routed_targets = list(self.routes.keys())
+            events = self.board.drain_outbox(targets=routed_targets, limit=limit)
+            skipped_heartbeat = self.board.count_pending_outbox(exclude_targets=routed_targets)
+        else:
+            events = self.board.drain_outbox(limit=limit)
+            skipped_heartbeat = 0
+
         delivered = 0
         dead_lettered = 0
-        skipped_heartbeat = 0
         results: list[dict[str, Any]] = []
 
         for event in events:
             adapter = self.routes.get(event["target"]) or self.default_adapter
-            if adapter is None:
-                skipped_heartbeat += 1
-                results.append(
-                    {
-                        "event_key": event["event_key"],
-                        "target": event["target"],
-                        "status": "left_for_heartbeat",
-                    }
-                )
-                continue
+            assert adapter is not None
 
             last_error = ""
             sent = False
@@ -217,7 +220,13 @@ class WakeRouter:
                     adapter.deliver(event)
                     sent = True
                     break
-                except (urllib.error.URLError, RuntimeError, OSError, NotImplementedError) as exc:
+                except (
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    RuntimeError,
+                    OSError,
+                    NotImplementedError,
+                ) as exc:
                     last_error = str(exc)
                     if isinstance(exc, NotImplementedError):
                         break
@@ -225,7 +234,7 @@ class WakeRouter:
                         self.sleep_fn(self.backoff_base * (2 ** (attempt - 1)))
 
             if sent:
-                self.board.ack_outbox(event["event_id"])
+                self.board.ack_outbox(event["event_id"], attempts=attempts_made)
                 delivered += 1
                 results.append(
                     {
@@ -237,7 +246,9 @@ class WakeRouter:
                     }
                 )
             else:
-                self.board.fail_outbox(event["event_id"], last_error, dead_letter=True)
+                self.board.fail_outbox(
+                    event["event_id"], last_error, dead_letter=True, attempts=attempts_made
+                )
                 self._write_dead_letter(event, adapter.name, last_error)
                 dead_lettered += 1
                 results.append(

@@ -38,19 +38,29 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|rk_(?:live|test)_[A-Za-z0-9]{16,}"
     r")\b"
 )
+# Covers quoted values (including spaces) and unquoted values >= 6 chars.
 _ASSIGNED_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)"
+    r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret|token)"
     r"(\s*[:=]\s*)"
-    r"([\"']?)(?!\[REDACTED_)([^\s\"',;}{]{6,})\3"
+    r"(?:"
+    r"([\"'])(?!\[REDACTED_)([^\"'\n]{6,})\3"
+    r"|(?!\[REDACTED_)([^\s\"',;}{]{6,})"
+    r")"
 )
-# International numbers with leading '+', e.g. +1-555-019-9999 or +44 20 7946 0958
 _INTL_PHONE_RE = re.compile(
     r"(?<!\w)\+\d{1,3}[\s.-]?(?:\(\d{1,4}\)[\s.-]?)?(?:\d[\s.-]?){6,12}\d(?!\w)"
 )
-# Parenthesized US numbers, e.g. (555) 010-2233
 _PAREN_PHONE_RE = re.compile(r"(?<!\w)\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)")
-# Separated 10-digit numbers, e.g. 555-019-9999 or 555.019.8821
 _SEP_PHONE_RE = re.compile(r"(?<![\w/.-])\d{3}[\s.-]\d{3}[\s.-]\d{4}(?!\w)")
+
+
+def _redact_assigned(match: re.Match[str]) -> str:
+    key = match.group(1)
+    sep = match.group(2)
+    quote = match.group(3)
+    if quote:
+        return f"{key}{sep}{quote}[REDACTED_TOKEN]{quote}"
+    return f"{key}{sep}[REDACTED_TOKEN]"
 
 
 class DefaultRegexScrubber:
@@ -63,7 +73,7 @@ class DefaultRegexScrubber:
         total = 0
         out = text
 
-        def _sub(pattern: re.Pattern[str], repl: str | object) -> None:
+        def _sub(pattern: re.Pattern[str], repl: object) -> None:
             nonlocal out, total
             out, count = pattern.subn(repl, out)  # type: ignore[arg-type]
             total += count
@@ -72,7 +82,7 @@ class DefaultRegexScrubber:
         _sub(_BEARER_RE, r"\1[REDACTED_TOKEN]")
         _sub(_JWT_RE, "[REDACTED_TOKEN]")
         _sub(_KNOWN_TOKEN_RE, "[REDACTED_TOKEN]")
-        _sub(_ASSIGNED_SECRET_RE, r"\1\2\3[REDACTED_TOKEN]\3")
+        _sub(_ASSIGNED_SECRET_RE, _redact_assigned)
         _sub(_EMAIL_RE, "[REDACTED_EMAIL]")
         _sub(_INTL_PHONE_RE, "[REDACTED_PHONE]")
         _sub(_PAREN_PHONE_RE, "[REDACTED_PHONE]")
