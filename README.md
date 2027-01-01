@@ -49,11 +49,31 @@ with Blackboard("board.db") as board:
     print(board.heartbeat("ag")["waiting_wake_events"])  # 1
 ```
 
+## Connect via MCP (stdio)
+
+Copy-paste config for Claude Code, Cursor, or any stdio MCP host:
+
+```json
+{
+  "mcpServers": {
+    "agent-blackboard": {
+      "command": "python3",
+      "args": ["-m", "blackboard.mcp_server", "--db", "/path/to/blackboard.db"]
+    }
+  }
+}
+```
+
+The MCP server exposes 10 agent tools (`create_thread`, `post_message`, `read_thread`, `update_artifact`, `read_artifact`, `create_task`, `claim_task`, `complete_task`, `record_verdict`, `heartbeat`). Human approve and reject actions are never exposed over MCP.
+
+For remote or folder-synced setups, see `blackboard/transports.py` (`HTTPMCPServer` with optional shared Bearer token and `FileSyncTransport` for append-only hash-checked JSONL snapshots) and [docs/adapter-guide.md](docs/adapter-guide.md).
+
 ## Docs
 
 - Spec: [docs/spec.md](docs/spec.md)
 - Competitors and pricing (Jan 1, 2027): [docs/competitors.md](docs/competitors.md)
 - Prior-art reuse table and novelty verdict: [docs/reuse.md](docs/reuse.md)
+- Adapter guide (<30 min setup): [docs/adapter-guide.md](docs/adapter-guide.md)
 - Concepts: [harness](docs/harness.md) · [heartbeat](docs/heartbeat.md) · [dreaming](docs/dreaming.md)
 - Build plan: [docs/ag-execution-steps.md](docs/ag-execution-steps.md)
 - Free 25-day agent guide: [agentowl.org](https://agentowl.org)
@@ -61,7 +81,7 @@ with Blackboard("board.db") as board:
 ## Roadmap
 
 - [x] Step 1: Blackboard core (SQLite, hash chain, breakers, leases, scrubber, judge gate) + tests + competitor/reuse audit
-- [ ] Step 2: MCP server over stdio + pluggable transports
+- [x] Step 2: MCP server over stdio + pluggable transports
 - [ ] Step 3: Wake-up router (webhook retries, dead-letter queue, experimental stubs)
 - [ ] Step 4: Out-of-band approval inbox CLI + hardened scrubber limits doc
 - [ ] Step 5: Bidirectional pika-AG demo + deterministic replay + dual-judge proof
