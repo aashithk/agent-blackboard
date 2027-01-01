@@ -19,6 +19,7 @@ DOCS_TO_CHECK = [
     "docs/reuse.md",
     "docs/security-limits.md",
     "docs/adapter-guide.md",
+    "docs/commercial-readiness.md",
     "docs/spec.md",
     "docs/harness.md",
     "docs/heartbeat.md",
